@@ -291,11 +291,132 @@ Add-QuXlsxRow $xlsxRows @('Customer G','Brand B','Model 10','SERIAL-G1','192.0.2
 $xlsxPath = Join-Path $tmp 'mps-import.xlsx'
 Write-QuXlsx -Path $xlsxPath -Sheets @(@{ Name = 'Fleet'; Rows = $xlsxRows.ToArray() })
 $impX = Import-QmMpsList -Path $xlsxPath
-Assert-Eq $impX.SheetName 'Fleet' 'xlsx reader uses the first sheet name'
+Assert-Eq $impX.SheetName 'Fleet' 'xlsx reader reports the sheet name'
 Assert-Eq $impX.TotalRows 3 'xlsx blank row is skipped'
 Assert-Eq $impX.WithIpCount 2 'xlsx IPs are read from inline strings'
 Assert-Eq $impX.Rows[0].SystemName 'host-f' 'xlsx typo header Sytem name is mapped'
 Assert-Eq (@($impX.Customers) -join '|') 'Customer F|Customer G' 'xlsx customers are collected'
+
+# Multi-sheet: cover/summary first, device list later
+$coverRows = New-Object System.Collections.Generic.List[object]
+Add-QuXlsxRow $coverRows @('Fleet summary')
+Add-QuXlsxRow $coverRows @('Generated for testing')
+Add-QuXlsxRow $coverRows @('Devices', '3')
+$deviceRows = New-Object System.Collections.Generic.List[object]
+Add-QuXlsxRow $deviceRows @('Customer Description', 'Model', 'SerialNumber', 'Network Address')
+Add-QuXlsxRow $deviceRows @('Customer I', 'Model 13', 'SERIAL-I1', '192.0.2.100')
+Add-QuXlsxRow $deviceRows @('Customer I', 'Model 13', 'SERIAL-I2', '192.0.2.101')
+$multiPath = Join-Path $tmp 'mps-multisheet.xlsx'
+Write-QuXlsx -Path $multiPath -Sheets @(
+    @{ Name = 'Summary'; Rows = $coverRows.ToArray() }
+    @{ Name = 'Devices'; Rows = $deviceRows.ToArray() }
+)
+$impMulti = Import-QmMpsList -Path $multiPath
+Assert-Eq $impMulti.SheetName 'Devices' 'multi-sheet workbook picks the MPS device sheet, not the cover'
+Assert-Eq $impMulti.TotalRows 2 'multi-sheet import reads device rows'
+Assert-Eq $impMulti.WithIpCount 2 'Network Address header maps to IP'
+Assert-Eq $impMulti.Rows[0].Ip '192.0.2.100' 'Network Address values are imported'
+
+# Title / banner rows above the header in xlsx
+$titleRows = New-Object System.Collections.Generic.List[object]
+Add-QuXlsxRow $titleRows @('MPS fleet export')
+Add-QuXlsxRow $titleRows @('Confidential placeholder')
+Add-QuXlsxRow $titleRows @('')
+Add-QuXlsxRow $titleRows @('Customer Description', 'Model', 'SerialNumber', 'Device IP')
+Add-QuXlsxRow $titleRows @('Customer J', 'Model 14', 'SERIAL-J1', '192.0.2.110')
+$titlePath = Join-Path $tmp 'mps-title-rows.xlsx'
+Write-QuXlsx -Path $titlePath -Sheets @(@{ Name = 'List'; Rows = $titleRows.ToArray() })
+$impTitle = Import-QmMpsList -Path $titlePath
+Assert-Eq $impTitle.HeaderIndex 3 'xlsx title rows above the header are skipped'
+Assert-Eq $impTitle.WithIpCount 1 'Device IP header alias is recognized'
+Assert-Eq $impTitle.Rows[0].Ip '192.0.2.110' 'Device IP value is imported'
+
+# Shared-lock open (Excel-like FileShare.ReadWrite) still imports
+$lockPath = Join-Path $tmp 'mps-locked.xlsx'
+Write-QuXlsx -Path $lockPath -Sheets @(@{ Name = 'Fleet'; Rows = $xlsxRows.ToArray() })
+$lockStream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+try {
+    $impLock = Import-QmMpsList -Path $lockPath
+    Assert-Eq $impLock.WithIpCount 2 'workbook open with ReadWrite share still imports'
+} finally { $lockStream.Dispose() }
+
+# .xlsm extension (same OOXML zip) imports like .xlsx
+$xlsmPath = Join-Path $tmp 'mps-import.xlsm'
+Copy-Item -LiteralPath $xlsxPath -Destination $xlsmPath -Force
+$impXlsm = Import-QmMpsList -Path $xlsmPath
+Assert-Eq $impXlsm.WithIpCount 2 'xlsm workbook imports like xlsx'
+Assert-Eq $impXlsm.Rows[0].Ip '192.0.2.60' 'xlsm IP values are read'
+
+# Merged header cell (value only in top-left of merge) + IP with surrounding text
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$mergePath = Join-Path $tmp 'mps-merged-header.xlsx'
+if (Test-Path $mergePath) { Remove-Item $mergePath -Force }
+$mergeZip = [System.IO.Compression.ZipFile]::Open($mergePath, 'Create')
+function Add-ZipTextMerge($Zip, $Name, $Text) {
+    $e = $Zip.CreateEntry($Name)
+    $st = $e.Open(); $bw = New-Object System.IO.StreamWriter($st, [Text.UTF8Encoding]::new($false))
+    $bw.Write($Text); $bw.Dispose(); $st.Dispose()
+}
+$mergeSheet = @'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Customer Description</t></is></c><c r="B1" t="inlineStr"><is><t>Model</t></is></c><c r="C1" t="inlineStr"><is><t>SerialNumber</t></is></c><c r="D1" t="inlineStr"><is><t>Ip Address</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Customer K</t></is></c><c r="B2" t="inlineStr"><is><t>Model 15</t></is></c><c r="C2" t="inlineStr"><is><t>SERIAL-K1</t></is></c><c r="D2" t="inlineStr"><is><t>192.0.2.120 (primary)</t></is></c></row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="D1:E1"/></mergeCells>
+</worksheet>
+'@
+$mergeWb = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Merged" sheetId="1" r:id="rId1"/></sheets></workbook>'
+$mergeWbRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+$mergeTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
+$mergeRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+Add-ZipTextMerge $mergeZip '[Content_Types].xml' $mergeTypes
+Add-ZipTextMerge $mergeZip '_rels/.rels' $mergeRels
+Add-ZipTextMerge $mergeZip 'xl/workbook.xml' $mergeWb
+Add-ZipTextMerge $mergeZip 'xl/_rels/workbook.xml.rels' $mergeWbRels
+Add-ZipTextMerge $mergeZip 'xl/worksheets/sheet1.xml' $mergeSheet
+$mergeZip.Dispose()
+$impMerge = Import-QmMpsList -Path $mergePath
+Assert-Eq $impMerge.WithIpCount 1 'merged Ip Address header is recognized'
+Assert-Eq $impMerge.Rows[0].Ip '192.0.2.120' 'IP with surrounding text still yields IPv4'
+Assert-Eq $impMerge.Rows[0].Customer 'Customer K' 'merged-header workbook imports customer'
+
+# Namespaced r:id only (no r: prefix on GetAttribute) still resolves the sheet part
+$nsPath = Join-Path $tmp 'mps-ns-rid.xlsx'
+if (Test-Path $nsPath) { Remove-Item $nsPath -Force }
+$nsZip = [System.IO.Compression.ZipFile]::Open($nsPath, 'Create')
+$nsSheet = @'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Customer Description</t></is></c><c r="B1" t="inlineStr"><is><t>Ip Address</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Customer L</t></is></c><c r="B2" t="inlineStr"><is><t>192.0.2.130</t></is></c></row>
+  </sheetData>
+</worksheet>
+'@
+# Relationship target is sheet9.xml (not sheet1) to prove we follow workbook rels, not a hardcoded path
+$nsWb = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="RelSheet" sheetId="1" r:id="rId9"/></sheets></workbook>'
+$nsWbRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet9.xml"/></Relationships>'
+$nsTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet9.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'
+$nsRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+Add-ZipTextMerge $nsZip '[Content_Types].xml' $nsTypes
+Add-ZipTextMerge $nsZip '_rels/.rels' $nsRels
+Add-ZipTextMerge $nsZip 'xl/workbook.xml' $nsWb
+Add-ZipTextMerge $nsZip 'xl/_rels/workbook.xml.rels' $nsWbRels
+Add-ZipTextMerge $nsZip 'xl/worksheets/sheet9.xml' $nsSheet
+$nsZip.Dispose()
+$impNs = Import-QmMpsList -Path $nsPath
+Assert-Eq $impNs.SheetName 'RelSheet' 'workbook relationship id resolves non-sheet1 part'
+Assert-Eq $impNs.Rows[0].Ip '192.0.2.130' 'relationship-target sheet rows import'
+
+# Misnamed OLE .xls bytes with .xlsx extension are rejected
+$oleXlsx = Join-Path $tmp 'fake-ole.xlsx'
+[System.IO.File]::WriteAllBytes($oleXlsx, [byte[]]@(0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00, 0x00))
+$threwOle = $false
+try { Import-QmMpsList -Path $oleXlsx | Out-Null } catch { $threwOle = $true; Assert-True ($_.Exception.Message -match '\.xls|97-2003|Save') 'OLE compound misnamed as xlsx explains save-as' }
+Assert-True $threwOle 'OLE compound with xlsx extension is rejected'
 
 $store = Join-Path $tmp 'mps-import.json'
 Save-QmMpsImport -Import $impX -Path $store -SelectedCustomer 'Customer F'

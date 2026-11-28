@@ -739,7 +739,7 @@ $importMps.Add_Click({
     if ($script:scanJob) { return }
     $d = New-Object Windows.Forms.OpenFileDialog -Property @{
         Title = 'Import list (MPS)'
-        Filter = 'MPS list (*.xlsx;*.csv)|*.xlsx;*.csv|Excel workbook (*.xlsx)|*.xlsx|CSV (*.csv)|*.csv|All files (*.*)|*.*'
+        Filter = 'MPS list (*.xlsx;*.xlsm;*.csv)|*.xlsx;*.xlsm;*.csv|Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|CSV (*.csv)|*.csv|All files (*.*)|*.*'
     }
     if ($script:lastMpsImportFolder -and (Test-Path -LiteralPath $script:lastMpsImportFolder)) {
         $d.InitialDirectory = $script:lastMpsImportFolder

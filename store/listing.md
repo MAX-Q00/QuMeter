@@ -4,7 +4,7 @@
 **Publisher:** QuSpace Studios (`QuSpace Studios LLC`)  
 **Store ID:** `9PDKLRNTBFZ7`  
 **Package Family Name:** `QuSpaceStudios.QuMeter_60dym0mcr3xcp`  
-**Version:** `2.2.5.0` (x64)  
+**Version:** `2.2.6.0` (x64)  
 
 ---
 
@@ -25,7 +25,7 @@ Read lifetime meter counts from networked printers over SNMP and export ready-to
 
 QuMeter is a fast, lightweight Windows desktop utility for managed print providers, copier technicians, and IT teams who need accurate lifetime meter counts from networked printers without deploying heavy cloud agents.
 
-Enter individual IP addresses, IP ranges (such as 10.0.1.1-50), or CIDR subnets, or import an existing MPS fleet list (.xlsx or .csv) and filter by customer. QuMeter queries devices over SNMPv1 or SNMPv2c using standard Printer-MIB and Host-Resources-MIB OIDs—with built-in HP private MIB fallbacks—to pull serial numbers, device models, sysDescr, total lifetime impressions, and monochrome/color page counts.
+Enter individual IP addresses, IP ranges (such as 10.0.1.1-50), or CIDR subnets, or import an existing MPS fleet list (.xlsx, .xlsm, or .csv) and filter by customer. QuMeter queries devices over SNMPv1 or SNMPv2c using standard Printer-MIB and Host-Resources-MIB OIDs—with built-in HP private MIB fallbacks—to pull serial numbers, device models, sysDescr, total lifetime impressions, and monochrome/color page counts.
 
 Export clean, ready-to-use files with one click:
 - e-automate Meter Import workbooks (.xlsx) and CSVs (Basic and Advanced layouts, with customizable column mapping and token-based remarks)
@@ -44,7 +44,7 @@ All scanning and data stay completely on your local computer and local network.
 
 1. Bulk SNMPv1/v2c meter discovery across IP lists, ranges, and CIDR subnets with live progress, cancellation, and timeout/no-serial filtering.
 2. One-click exports to e-automate (.xlsx and CSV, Basic or Advanced), multi-sheet Excel (.xlsx), standard MPS CSV, and FMAudit-style CSV.
-3. Import MPS fleet lists (.xlsx or .csv), filter scans by customer, and merge live SNMP meter readings with customer, asset, and serial details.
+3. Import MPS fleet lists (.xlsx, .xlsm, or .csv), filter scans by customer, and merge live SNMP meter readings with customer, asset, and serial details.
 4. Customizable e-automate export mappings and dynamic meter remarks with {date}, {time}, {ip}, {serial}, and {model} tokens.
 5. Built-in Automate tab to run scheduled Daily, Weekly, or Monthly unattended meter pulls to local folders or network shares.
 
