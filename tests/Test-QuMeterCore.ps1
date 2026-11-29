@@ -496,11 +496,42 @@ Assert-Eq $reading.Status 'Imported' 'imported row with an IP is marked Imported
 Assert-Eq $reading.Customer 'Customer A' 'imported reading carries customer'
 $readingNo = ConvertTo-QmImportedReading $imp.Rows[3]
 Assert-Eq $readingNo.Status 'No IP' 'imported row without an IP is marked No IP'
+Assert-Eq (Get-QmImportHighlightKind $readingNo) 'noip' 'blank IP row highlights as noip'
+Assert-Eq ((Get-QmImportHighlightBackColorArgb 'noip') -join ',') '255,249,196' 'no-IP highlight is soft yellow'
 Assert-True (-not (Test-QmRespondedStatus 'Imported')) 'Imported does not count as a scan response'
 Assert-True (-not (Test-QmRespondedStatus 'No IP')) 'No IP does not count as a scan response'
 Assert-True (Test-QmRespondedStatus 'OK') 'OK still counts as a scan response'
 $ipText = Get-QuMeterRespondedIpText -Readings @($reading, $readingNo, $scan)
 Assert-Eq $ipText '192.0.2.60' 'Responding IPs ignores Imported and No IP rows'
+
+Assert-True (Test-QmMpsUsbNotConnected 'USB') 'USB alone is USB-not-connected'
+Assert-True (Test-QmMpsUsbNotConnected 'USB Not Connected') 'USB Not Connected phrase is detected'
+Assert-True (Test-QmMpsUsbNotConnected 'usb printer') 'USB token is case-insensitive'
+Assert-True (-not (Test-QmMpsUsbNotConnected '')) 'blank IP raw is not USB'
+Assert-True (-not (Test-QmMpsUsbNotConnected '192.0.2.10')) 'IPv4 is not USB'
+Assert-True (-not (Test-QmMpsUsbNotConnected 'bus')) 'bus alone is not USB'
+$csvUsb = @(
+    'Customer Description,Model,SerialNumber,Ip Address',
+    'Customer U,Model USB,SERIAL-U1,USB',
+    'Customer U,Model USB,SERIAL-U2,USB Not Connected',
+    'Customer U,Model Net,SERIAL-U3,192.0.2.100',
+    'Customer U,Model Bad,SERIAL-U4,not-an-ip'
+) -join "`n"
+$impUsb = Import-QmMpsListFromCsvText -Text $csvUsb
+Assert-Eq $impUsb.WithIpCount 1 'USB and invalid host rows do not count as usable IPs'
+Assert-Eq $impUsb.NoIpCount 3 'USB and invalid host rows stay as no-IP import rows'
+$usbReading = ConvertTo-QmImportedReading $impUsb.Rows[0]
+Assert-Eq $usbReading.Status (Get-QmMpsUsbStatus) 'USB IP cell becomes status USB'
+Assert-Eq (Get-QmImportHighlightKind $usbReading) 'usb' 'USB row highlights as usb'
+Assert-Eq ((Get-QmImportHighlightBackColorArgb 'usb') -join ',') '255,205,210' 'USB highlight is soft red'
+Assert-True ($usbReading.ErrorMessage -match 'USB') 'USB reading explains USB not connected'
+$usbReading2 = ConvertTo-QmImportedReading $impUsb.Rows[1]
+Assert-Eq $usbReading2.Status (Get-QmMpsUsbStatus) 'USB Not Connected phrase becomes status USB'
+$badHost = ConvertTo-QmImportedReading $impUsb.Rows[3]
+Assert-Eq $badHost.Status (Get-QmMpsNoIpStatus) 'non-USB invalid host stays No IP'
+Assert-Eq (Get-QmImportHighlightKind $badHost) 'noip' 'non-USB invalid host highlights as noip'
+Assert-True (-not (Test-QmRespondedStatus (Get-QmMpsUsbStatus))) 'USB does not count as a scan response'
+Assert-Eq (Get-QmImportHighlightKind $reading) '' 'imported IP row has no special highlight'
 
 $threw = $false
 try { Import-QmMpsListFromCsvText -Text "Customer,Model,SerialNumber`nCustomer D,Model 5,SERIAL-D1" | Out-Null } catch { $threw = $true; Assert-True ($_.Exception.Message -match 'no IP address column') 'missing IP column explains the error' }

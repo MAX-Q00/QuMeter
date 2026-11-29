@@ -5,7 +5,7 @@
 $script:QmCoreRoot = $PSScriptRoot
 if (-not $script:QmCoreRoot) { $script:QmCoreRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
 # Single source of truth for the app version. Bump this before tagging a GitHub release.
-$script:QmVersion = '2.2.6'
+$script:QmVersion = '2.2.7'
 $script:QmPublisher = 'QuSpace Studios LLC'
 $script:QmProductName = 'QuMeter'
 $script:QmCopyrightYear = '2026'
@@ -671,6 +671,16 @@ function Test-QmIpv4Address {
     return $true
 }
 
+function Test-QmMpsUsbNotConnected {
+    # Fleet lists often put USB / USB Not Connected in the IP column for local USB printers.
+    param([string]$IpRaw)
+    if ([string]::IsNullOrWhiteSpace($IpRaw)) { return $false }
+    return [bool]($IpRaw.Trim() -match '(?i)\bUSB\b')
+}
+
+function Get-QmMpsNoIpStatus { return 'No IP' }
+function Get-QmMpsUsbStatus { return 'USB' }
+
 function ConvertTo-QmIpv4Address {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
@@ -984,10 +994,24 @@ function ConvertTo-QmImportedReading {
     $r.Total = [string]$Row.Total
     $r.Mono = [string]$Row.Mono
     $r.Color = [string]$Row.Color
-    if ($Row.HasIp) { $r.Status = 'Imported' } else { $r.Status = 'No IP' }
+    $ipRaw = [string]$Row.IpRaw
+    $isUsb = -not $Row.HasIp -and (Test-QmMpsUsbNotConnected $ipRaw)
+    if ($Row.HasIp) {
+        $r.Status = 'Imported'
+    } elseif ($isUsb) {
+        $r.Status = (Get-QmMpsUsbStatus)
+    } else {
+        $r.Status = (Get-QmMpsNoIpStatus)
+    }
     $r.SysDescr = [string]$Row.SystemName
-    if (-not $Row.HasIp -and $Row.IpRaw) {
-        $r.ErrorMessage = "No usable IP ($($Row.IpRaw))"
+    if ($isUsb) {
+        if ($ipRaw -and $ipRaw.Trim() -ne 'USB') {
+            $r.ErrorMessage = "USB not connected ($ipRaw)"
+        } else {
+            $r.ErrorMessage = 'USB not connected'
+        }
+    } elseif (-not $Row.HasIp -and $ipRaw) {
+        $r.ErrorMessage = "No usable IP ($ipRaw)"
     } elseif (-not $Row.HasIp) {
         $r.ErrorMessage = 'No IP in the imported list'
     }
@@ -1004,6 +1028,25 @@ function ConvertTo-QmImportedReading {
         $r.DaysStale = [string]$Row.DaysStale
     }
     return $r
+}
+
+function Get-QmImportHighlightKind {
+    # Returns 'usb', 'noip', or '' for results-grid row coloring after an MPS import.
+    param($Reading)
+    if ($null -eq $Reading) { return '' }
+    $status = [string]$Reading.Status
+    if ($status -eq (Get-QmMpsUsbStatus)) { return 'usb' }
+    if ($status -eq (Get-QmMpsNoIpStatus)) { return 'noip' }
+    return ''
+}
+
+function Get-QmImportHighlightBackColorArgb {
+    param([string]$Kind)
+    switch ($Kind) {
+        'usb'  { return ,@(255, 205, 210) }  # soft red
+        'noip' { return ,@(255, 249, 196) }  # soft yellow
+        default { return ,@() }
+    }
 }
 
 function Copy-QmMpsFieldsToReading {
