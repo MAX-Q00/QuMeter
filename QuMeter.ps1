@@ -291,6 +291,8 @@ $script:listSource = ''
 $script:updatingCustomerFilter = $false
 $script:updatingTargets = $false
 $script:lastScanReadings = @()
+$script:miEditEntry = $null
+$script:editFocusField = ''
 $split = New-Object Windows.Forms.SplitContainer
 $split.Width = 1000
 $split.Height = 700
@@ -302,9 +304,10 @@ $split.Panel1MinSize = 200
 $split.Panel2MinSize = 160
 [void]$tabManual.Controls.Add($split)
 $leftTable = Add-C $split.Panel1 (New-Object Windows.Forms.TableLayoutPanel -Property @{
-    Dock = 'Fill'; ColumnCount = 1; RowCount = 3; Padding = '0,0,0,0'
+    Dock = 'Fill'; ColumnCount = 1; RowCount = 4; Padding = '0,0,0,0'
 })
 [void]$leftTable.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::Percent, 100)))
+[void]$leftTable.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]::AutoSize)))
 [void]$leftTable.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]::AutoSize)))
 [void]$leftTable.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]::Percent, 100)))
 [void]$leftTable.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]::AutoSize)))
@@ -314,6 +317,37 @@ $settingsHost = New-Object Windows.Forms.Panel -Property @{
 }
 $leftTable.Controls.Add($settingsHost, 0, 0)
 
+$importSummary = New-Object Windows.Forms.Panel -Property @{
+    Dock = 'Top'; Height = 52; Visible = $false; Padding = '6,4,6,4'
+    BackColor = [Drawing.Color]::FromArgb(248, 249, 250)
+}
+$importSummaryText = New-Object Windows.Forms.Label -Property @{
+    AutoSize = $true; Location = '8,6'
+}
+$legend = Get-QmMpsLegendText
+$swatchNoIp = New-Object Windows.Forms.Panel -Property @{
+    Location = '8,28'; Size = '14,14'
+    BackColor = [Drawing.Color]::FromArgb(255, 249, 196)
+    BorderStyle = 'FixedSingle'
+}
+$legendNoIp = New-Object Windows.Forms.Label -Property @{
+    AutoSize = $true; Location = '26,26'; Text = [string]$legend.NoIp
+}
+$swatchUsb = New-Object Windows.Forms.Panel -Property @{
+    Location = '160,28'; Size = '14,14'
+    BackColor = [Drawing.Color]::FromArgb(255, 205, 210)
+    BorderStyle = 'FixedSingle'
+}
+$legendUsb = New-Object Windows.Forms.Label -Property @{
+    AutoSize = $true; Location = '178,26'; Text = [string]$legend.Usb
+}
+[void]$importSummary.Controls.Add($importSummaryText)
+[void]$importSummary.Controls.Add($swatchNoIp)
+[void]$importSummary.Controls.Add($legendNoIp)
+[void]$importSummary.Controls.Add($swatchUsb)
+[void]$importSummary.Controls.Add($legendUsb)
+$leftTable.Controls.Add($importSummary, 0, 1)
+
 $grid = New-Object Windows.Forms.DataGridView -Property @{
     Dock = 'Fill'
     AllowUserToAddRows = $false; AllowUserToDeleteRows = $false; ReadOnly = $true
@@ -322,13 +356,13 @@ $grid = New-Object Windows.Forms.DataGridView -Property @{
     AllowUserToResizeColumns = $true; AllowUserToOrderColumns = $true
     ShowCellToolTips = $true
 }
-$leftTable.Controls.Add($grid, 0, 1)
+$leftTable.Controls.Add($grid, 0, 2)
 
 $bottom = New-Object Windows.Forms.FlowLayoutPanel -Property @{
     Dock = 'Fill'; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'
     WrapContents = $true; Padding = '4,6,4,4'; FlowDirection = 'LeftToRight'
 }
-$leftTable.Controls.Add($bottom, 0, 2)
+$leftTable.Controls.Add($bottom, 0, 3)
 
 $settingsFlow = New-Object Windows.Forms.FlowLayoutPanel -Property @{
     Dock = 'Top'; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'
@@ -480,6 +514,10 @@ $grid.Add_CellToolTipTextNeeded({
 })
 Set-Acc $grid 'Scan results'
 
+$editEntry = New-B $bottom '&Edit...' 0 0 90 30
+$editEntry.Enabled = $false
+Set-Acc $editEntry 'Edit entry'
+$editEntry.Margin = New-Object Windows.Forms.Padding(0, 0, 12, 4)
 $exportEa   = New-B $bottom 'Export e-automate' 0 0 130 30
 $exportMps  = New-B $bottom 'Export MPS' 0 0 100 30
 $exportXlsx = New-B $bottom 'Export Excel' 0 0 110 30
@@ -556,7 +594,10 @@ Scan
 Paste IPs, ranges (10.0.1.1-10.0.1.50 or 10.0.1.1-50) or CIDR (10.0.1.0/24), set the community (usually public), and click Scan. If the IP box is empty and an MPS list is imported, Scan queries the imported IPs for the selected customer (or every imported IP when All customers is selected) and merges the meters with the imported customer details. Click Stop scan to cancel a running scan: results already collected are kept, and addresses not yet probed are marked Cancelled. Exports warn you if the scan was stopped, because those results are incomplete.
 
 Import list (MPS)
-Click Import list (MPS)... under Scan to load an MPS fleet report (.xlsx, .xlsm, or .csv). QuMeter reads the IP, customer, brand, model, serial, asset, and other columns, fills the results list, and stores that list until you import again. Older .xls files need to be saved as .xlsx first. Rows with no usable IP stay in the list (yellow, status No IP) and are not scanned. Rows whose IP cell indicates USB (for example USB or USB Not Connected) stay in the list (red, status USB) and are not scanned. Those rows stay visible even when the serial-number filter is on. Blank rows are skipped. The imported list is saved in mps-import.json and comes back after you restart the app.
+Click Import list (MPS)... under Scan to load an MPS fleet report (.xlsx, .xlsm, or .csv). QuMeter reads the IP, customer, brand, model, serial, asset, connection type/status, and other columns, fills the results list, and stores that list until you import again. Older .xls files need to be saved as .xlsx first. After import (and after changing the customer filter), the list is sorted with USB-not-connected rows first (red), then no-IP rows (yellow), then the rest, keeping original order inside each group. A summary strip above the grid shows imported counts and a colour legend. Rows with no usable IP stay in the list (yellow, status No IP) and are not scanned. Rows marked USB (IP cell or Connection type) stay red unless Connection status explicitly says connected/online/ready/active/ok; connected USB rows are not highlighted. Those attention rows stay visible even when the serial-number filter is on. Blank rows are skipped. The imported list is saved in mps-import.json and comes back after you restart the app.
+
+Edit an imported entry
+Select exactly one row, then click Edit..., press Enter, choose Edit entry... on the right-click menu, or double-click a cell. Change IP, customer, brand, model, serial, asset, system name, connection type, and connection status. Leave IP blank for No IP, or enter USB for a USB marker. Invalid IPs are rejected and the list is unchanged. Edits are saved with the imported list. Editing is disabled while a scan is running or while the grid is showing merged scan results.
 
 Customer drop-down
 IP Search/No Customer is always the first item. It is the default (and the only item) when no list is imported. After an import, All customers and each customer in the file appear under it. Picking a customer shows only that customer's rows in the list. Clicking or tabbing into the Printer IPs box, or typing an IP or range, switches the drop-down to IP Search/No Customer. In that mode Scan uses the addresses in the box as a normal scan, with no customer filter.
@@ -700,12 +741,31 @@ function Set-MpsCustomerFilterItems([string]$Selected) {
         $customerFilter.Enabled = $true
     } finally { $script:updatingCustomerFilter = $false }
 }
-function Show-MpsImportedList {
-    if (Test-QmMpsIpSearchMode $script:mpsSelectedCustomer) { return }
+function Update-ImportSummaryStrip {
+    $show = [bool]($script:mpsImport -and $script:listSource -eq 'import' -and -not (Test-QmMpsIpSearchMode $script:mpsSelectedCustomer))
+    $importSummary.Visible = $show
+    if (-not $show) { return }
     $rows = Get-MpsFilterRows
+    $importSummaryText.Text = Get-QmMpsSummaryStripText $rows
+    $legend = Get-QmMpsLegendText
+    $legendNoIp.Text = [string]$legend.NoIp
+    $legendUsb.Text = [string]$legend.Usb
+    $usbRgb = Get-QmImportHighlightBackColorArgb 'usb'
+    $noIpRgb = Get-QmImportHighlightBackColorArgb 'noip'
+    if ($usbRgb.Count -ge 3) { $swatchUsb.BackColor = [Drawing.Color]::FromArgb([int]$usbRgb[0], [int]$usbRgb[1], [int]$usbRgb[2]) }
+    if ($noIpRgb.Count -ge 3) { $swatchNoIp.BackColor = [Drawing.Color]::FromArgb([int]$noIpRgb[0], [int]$noIpRgb[1], [int]$noIpRgb[2]) }
+}
+function Show-MpsImportedList {
+    if (Test-QmMpsIpSearchMode $script:mpsSelectedCustomer) {
+        $importSummary.Visible = $false
+        return
+    }
+    $rows = Sort-QmMpsRowsByAttention (Get-MpsFilterRows)
     Set-TargetText (Get-QmMpsIpText $rows)
     $script:readings.Clear()
-    Add-QmReadingsToList -List $script:readings -Items @($rows | ForEach-Object { ConvertTo-QmImportedReading $_ })
+    $imported = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $rows) { [void]$imported.Add((ConvertTo-QmImportedReading $row)) }
+    Add-QmReadingsToList -List $script:readings -Items $imported
     $script:listSource = 'import'
     $script:scanWasCancelled = $false
     Show-ManualResults
@@ -837,7 +897,14 @@ function Get-ExportMapping {
 }
 $script:readings = New-Object System.Collections.Generic.List[QuMeterSnmp.PrinterReading]
 $script:scanWasCancelled = $false
-function Get-CurrentReadings { Get-QuMeterVisibleReadings -Readings @($script:readings) -ExcludeTimedOut $excludeTo.Checked -ExcludeNoSerial $excludeNoSerial.Checked }
+function Get-CurrentReadings {
+    $visible = Get-QuMeterVisibleReadings -Readings @($script:readings) -ExcludeTimedOut $excludeTo.Checked -ExcludeNoSerial $excludeNoSerial.Checked
+    if ($script:listSource -eq 'import' -or ($script:listSource -eq 'scan' -and $script:mpsImport)) {
+        $sorted = Sort-QmMpsRowsByAttention $visible
+        return ,$sorted.ToArray()
+    }
+    return ,$visible
+}
 function Get-LastExportDir {
     if ($script:lastExportFolder -and (Test-Path -LiteralPath $script:lastExportFolder)) { return $script:lastExportFolder }
     try {
@@ -917,35 +984,195 @@ function Start-QmGridSelectionClear {
     })
     $script:gridSelTimer.Start()
 }
+function Update-EditEntryButtonState {
+    $scanning = [bool]$script:scanJob
+    $selCount = @($grid.SelectedRows).Count
+    $canEdit = (-not $scanning) -and ($script:listSource -eq 'import') -and [bool]$script:mpsImport -and ($selCount -eq 1)
+    $editEntry.Enabled = $canEdit
+    if ($script:miEditEntry) { $script:miEditEntry.Enabled = $canEdit }
+    $tip = ''
+    if ($scanning) { $tip = 'Wait for the scan to finish.' }
+    elseif ($script:listSource -eq 'scan') { $tip = 'Editing is disabled while the grid shows scan results. Re-open the imported list (pick a customer) to edit entries.' }
+    elseif (-not $script:mpsImport) { $tip = 'Import a list before editing entries.' }
+    elseif ($selCount -ne 1) { $tip = 'Select exactly one row to edit.' }
+    $uiTip.SetToolTip($editEntry, $tip)
+}
+function Get-SelectedImportReading {
+    $rows = @($grid.SelectedRows)
+    if ($rows.Count -ne 1) { return $null }
+    return $rows[0].Tag
+}
+function Get-GridColumnEditFieldName([string]$ColumnName) {
+    switch ($ColumnName) {
+        'IP' { return 'Ip' }
+        'Customer' { return 'Customer' }
+        'Brand' { return 'Brand' }
+        'Model' { return 'Model' }
+        'Serial' { return 'Serial' }
+        'Asset' { return 'AssetNumber' }
+        'System' { return 'SystemName' }
+        default { return 'Ip' }
+    }
+}
+function Show-QmMpsEditEntryDialog {
+    param($Reading, [string]$FocusField = 'Ip')
+    if (-not $Reading -or -not $script:mpsImport) { return $false }
+    if ($script:listSource -ne 'import') {
+        Msg 'Editing is disabled while the grid shows scan results. Pick a customer to return to the imported list first.'
+        return $false
+    }
+    $rowKey = Get-QmMpsRowKey $Reading
+    if (-not $rowKey) {
+        Msg 'Could not identify that entry for editing.'
+        return $false
+    }
+    $dlg = New-Object Windows.Forms.Form -Property @{
+        Text = 'Edit entry'
+        FormBorderStyle = 'FixedDialog'
+        StartPosition = 'CenterParent'
+        MinimizeBox = $false
+        MaximizeBox = $false
+        ShowInTaskbar = $false
+        ClientSize = '420,360'
+        Font = $grid.Font
+    }
+    $y = 12
+    $fields = [ordered]@{
+        Ip = 'IP'
+        Customer = 'Customer'
+        Brand = 'Brand'
+        Model = 'Model'
+        Serial = 'Serial'
+        AssetNumber = 'Asset number'
+        SystemName = 'System name'
+        ConnectionType = 'Connection type'
+        ConnectionStatus = 'Connection status'
+    }
+    $boxes = @{}
+    foreach ($name in $fields.Keys) {
+        $lbl = New-Object Windows.Forms.Label -Property @{ Text = $fields[$name]; Location = "12,$y"; AutoSize = $true }
+        $tb = New-Object Windows.Forms.TextBox -Property @{ Location = "140,$y"; Width = 260 }
+        $val = ''
+        if ($name -eq 'Ip') {
+            if ($Reading.PSObject.Properties.Name -contains 'IpRaw' -and $Reading.IpRaw) { $val = [string]$Reading.IpRaw }
+            elseif ($Reading.Ip) { $val = [string]$Reading.Ip }
+            elseif ((Get-QmImportHighlightKind $Reading) -eq 'usb') { $val = 'USB' }
+        } elseif ($Reading.PSObject.Properties.Name -contains $name) {
+            $val = [string]$Reading.$name
+        }
+        $tb.Text = $val
+        [void]$dlg.Controls.Add($lbl)
+        [void]$dlg.Controls.Add($tb)
+        $boxes[$name] = $tb
+        $y += 28
+    }
+    $err = New-Object Windows.Forms.Label -Property @{
+        ForeColor = [Drawing.Color]::Firebrick
+        Location = "12,$y"
+        Size = '388,32'
+        Text = ''
+    }
+    [void]$dlg.Controls.Add($err)
+    $y += 36
+    $ok = New-Object Windows.Forms.Button -Property @{ Text = 'OK'; Location = "220,$y"; Width = 80; DialogResult = 'None' }
+    $cancel = New-Object Windows.Forms.Button -Property @{ Text = 'Cancel'; Location = "310,$y"; Width = 80; DialogResult = 'Cancel' }
+    $dlg.AcceptButton = $ok
+    $dlg.CancelButton = $cancel
+    [void]$dlg.Controls.Add($ok)
+    [void]$dlg.Controls.Add($cancel)
+    $focusName = $FocusField
+    if (-not $boxes.ContainsKey($focusName)) { $focusName = 'Ip' }
+    $dlg.Add_Shown({ $boxes[$focusName].Select(); $boxes[$focusName].Focus() })
+    $ok.Add_Click({
+        $check = Test-QmEditedIpValid $boxes['Ip'].Text
+        if (-not $check.Ok) {
+            $err.Text = $check.Message
+            $boxes['Ip'].Select()
+            $boxes['Ip'].Focus()
+            return
+        }
+        $result = Update-QmMpsImportRow -Import $script:mpsImport -RowKey $rowKey -Fields @{
+            Ip = $boxes['Ip'].Text
+            Customer = $boxes['Customer'].Text
+            Brand = $boxes['Brand'].Text
+            Model = $boxes['Model'].Text
+            Serial = $boxes['Serial'].Text
+            AssetNumber = $boxes['AssetNumber'].Text
+            SystemName = $boxes['SystemName'].Text
+            ConnectionType = $boxes['ConnectionType'].Text
+            ConnectionStatus = $boxes['ConnectionStatus'].Text
+        }
+        if (-not $result.Ok) {
+            $err.Text = $result.Message
+            return
+        }
+        $script:mpsImport = $result.Import
+        try {
+            Save-QmMpsImport -Import $script:mpsImport -Path $script:mpsImportPath -SelectedCustomer $script:mpsSelectedCustomer
+        } catch { }
+        Persist
+        $dlg.DialogResult = 'OK'
+        $dlg.Close()
+    })
+    $dr = $dlg.ShowDialog($f)
+    $dlg.Dispose()
+    if ($dr -eq 'OK') {
+        Show-MpsImportedList
+        return $true
+    }
+    return $false
+}
+function Invoke-QmMpsEditSelectedEntry {
+    param([string]$FocusField = 'Ip')
+    if ($script:scanJob) { return }
+    if ($script:listSource -ne 'import' -or -not $script:mpsImport) {
+        Update-EditEntryButtonState
+        return
+    }
+    $reading = Get-SelectedImportReading
+    if (-not $reading) {
+        Msg 'Select exactly one row to edit.'
+        return
+    }
+    [void](Show-QmMpsEditEntryDialog -Reading $reading -FocusField $FocusField)
+}
 function Show-ManualResults {
     $grid.Rows.Clear()
     $responded.Text = Get-QuMeterRespondedIpText -Readings @($script:readings) -ExcludeNoSerial $excludeNoSerial.Checked
     $visible = Get-CurrentReadings
+    $foreRgb = Get-QmImportHighlightForeColorArgb
+    $fore = [Drawing.Color]::FromArgb([int]$foreRgb[0], [int]$foreRgb[1], [int]$foreRgb[2])
     foreach ($r in $visible) {
         $kind = Get-QmImportHighlightKind $r
         $ipText = Get-QmImportIpDisplayText $r
         $i = $grid.Rows.Add($ipText, $r.Status, $r.Serial, $r.Model, $r.Total, $r.Mono, $r.Color, $r.Customer, $r.Brand, $r.AssetNumber, $r.SystemName, $r.SysDescr, $r.ErrorMessage)
+        $grid.Rows[$i].Tag = $r
         if ($r.Status -eq 'Cancelled') { $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.Color]::FromArgb(150, 90, 0) }
         elseif ($kind -eq 'usb' -or $kind -eq 'noip') {
             $rgb = Get-QmImportHighlightBackColorArgb $kind
             if ($rgb -and $rgb.Count -ge 3) {
-                $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.SystemColors]::ControlText
+                $grid.Rows[$i].DefaultCellStyle.ForeColor = $fore
                 $grid.Rows[$i].DefaultCellStyle.BackColor = [Drawing.Color]::FromArgb([int]$rgb[0], [int]$rgb[1], [int]$rgb[2])
                 $grid.Rows[$i].Cells['IP'].Style.Font = New-Object Drawing.Font($grid.Font, [Drawing.FontStyle]::Italic)
+                $grid.Rows[$i].Cells['IP'].Style.ForeColor = $fore
             }
         }
         elseif ($r.Status -eq 'Imported') { $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.SystemColors]::ControlText }
         elseif ($r.Status -ne 'OK') { $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.Color]::Firebrick }
     }
-    Start-QmGridSelectionClear
+    if ($script:listSource -eq 'import') {
+        Clear-QmGridSelection
+    } else {
+        Start-QmGridSelectionClear
+    }
     Update-CopyButton
+    Update-ImportSummaryStrip
+    Update-EditEntryButtonState
     Set-ScanProgressVisible $false
     $c = Get-ScanCounts
     $shown = @($visible).Count
     if ($script:listSource -eq 'import') {
-        $ipCount = @($visible | Where-Object { $_.Status -eq 'Imported' }).Count
-        $noIpCount = @($visible | Where-Object { $_.Status -eq (Get-QmMpsNoIpStatus) }).Count
-        $usbCount = @($visible | Where-Object { $_.Status -eq (Get-QmMpsUsbStatus) }).Count
+        $counts = Get-QmMpsAttentionCounts $visible
         $who = $script:mpsSelectedCustomer
         if (Test-QmMpsAllCustomersMode $who) { $who = 'all customers' }
         $src = ''
@@ -953,14 +1180,14 @@ function Show-ManualResults {
         Set-ProgressBarState $scanBar 'normal'
         $bits = New-Object System.Collections.Generic.List[string]
         [void]$bits.Add("$shown row(s)")
-        [void]$bits.Add("$ipCount with an IP")
-        [void]$bits.Add("$noIpCount with no IP")
-        if ($usbCount -gt 0) { [void]$bits.Add("$usbCount USB (not connected)") }
+        [void]$bits.Add("$($counts.NoIp) with no IP")
+        if ($counts.UsbSetup -gt 0) { [void]$bits.Add("$($counts.UsbSetup) USB setup ($($counts.UsbNotConnected) not connected)") }
         Set-AppStatus "Imported list$src ($who): $($bits -join ', '). Click Scan to read meters for the IPs shown."
         if ($scanCount) { $scanCount.Text = '' }
         Update-ExportButtons
         return
     }
+    $importSummary.Visible = $false
     $checked = $c.Total - $c.Cancelled
     if ($script:scanWasCancelled) {
         Set-ProgressBarState $scanBar 'paused'
@@ -984,6 +1211,7 @@ function Set-ScanControlsRunning([bool]$running) {
     $f.UseWaitCursor = [bool]$running
     $f.AcceptButton = $(if ($running) { $scanCancel } else { $scan })
     Update-ExportButtons
+    Update-EditEntryButtonState
 }
 function Complete-ManualScan($j) {
     $script:scanTimer.Stop()
@@ -1052,6 +1280,44 @@ $copyIps.Add_Click({
 $responded.Add_TextChanged({ Update-CopyButton })
 Update-CopyButton
 $editMap.Add_Click({ Start-Process notepad.exe -ArgumentList "`"$mappingPath`"" })
+$editEntry.Add_Click({ Invoke-QmMpsEditSelectedEntry })
+$gridMenu = New-Object Windows.Forms.ContextMenuStrip
+$script:miEditEntry = $gridMenu.Items.Add('Edit entry...')
+$script:miEditEntry.Add_Click({ Invoke-QmMpsEditSelectedEntry })
+$grid.ContextMenuStrip = $gridMenu
+$gridMenu.Add_Opening({
+    try {
+        $pt = $grid.PointToClient([Windows.Forms.Control]::MousePosition)
+        $hit = $grid.HitTest($pt.X, $pt.Y)
+        if ($hit.RowIndex -ge 0) {
+            foreach ($row in @($grid.Rows)) { $row.Selected = $false }
+            $grid.Rows[$hit.RowIndex].Selected = $true
+            try { $grid.CurrentCell = $grid.Rows[$hit.RowIndex].Cells[0] } catch { }
+        }
+    } catch { }
+    Update-EditEntryButtonState
+})
+$grid.Add_SelectionChanged({ Update-EditEntryButtonState })
+$grid.Add_KeyDown({
+    if ($_.KeyCode -eq 'Enter' -or $_.KeyCode -eq 'Return') {
+        if ($editEntry.Enabled) {
+            $_.Handled = $true
+            $_.SuppressKeyPress = $true
+            Invoke-QmMpsEditSelectedEntry
+        }
+    }
+})
+$grid.Add_CellDoubleClick({
+    if ($_.RowIndex -lt 0 -or $_.ColumnIndex -lt 0) { return }
+    if (-not $editEntry.Enabled -and $script:listSource -ne 'import') { return }
+    try {
+        $grid.ClearSelection()
+        $grid.Rows[$_.RowIndex].Selected = $true
+        $colName = $grid.Columns[$_.ColumnIndex].Name
+        $focus = Get-GridColumnEditFieldName $colName
+        Invoke-QmMpsEditSelectedEntry -FocusField $focus
+    } catch { Msg $_.Exception.Message 'Warning' }
+})
 $exportCsv.Add_Click({
     $list = Get-CurrentReadings
     if (-not $list -or $list.Count -eq 0) {

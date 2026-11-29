@@ -608,6 +608,10 @@ function Get-QmMpsFieldMap {
         Total = @('total count', 'totalcount', 'total pages', 'totalpages', 'total', 'lifetime', 'lifetime total')
         Mono = @('mono count', 'monocount', 'mono pages', 'monopages', 'mono', 'bw', 'b w', 'black', 'black white')
         Color = @('color count', 'colorcount', 'color pages', 'colorpages', 'color', 'colour', 'colour count')
+        ConnectionType = @(
+            'connection', 'connection type', 'connectivity', 'interface', 'port', 'port type', 'connected via'
+        )
+        ConnectionStatus = @('connection status', 'status', 'device status', 'state')
     }
     foreach ($field in $pairs.Keys) {
         foreach ($alias in $pairs[$field]) { $map[$alias] = $field }
@@ -671,20 +675,285 @@ function Test-QmIpv4Address {
     return $true
 }
 
+function Test-QmMpsUsbMarker {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $t = $Value.Trim()
+    return [bool]($t -match '(?i)\bUSB\b' -or $t -match '(?i)^USB\d*$')
+}
+
 function Test-QmMpsUsbNotConnected {
     param([string]$IpRaw)
-    if ([string]::IsNullOrWhiteSpace($IpRaw)) { return $false }
-    return [bool]($IpRaw.Trim() -match '(?i)\bUSB\b')
+    return (Test-QmMpsUsbMarker $IpRaw)
+}
+
+function Test-QmMpsUsbConnectedStatus {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return [bool]($Value.Trim() -match '(?i)\b(connected|online|ready|active|ok)\b')
 }
 
 function Get-QmMpsNoIpStatus { return 'No IP' }
 function Get-QmMpsUsbStatus { return 'USB' }
 
+function New-QmMpsRowId {
+    return ([guid]::NewGuid().ToString('N'))
+}
+
+function Get-QmMpsRowKey {
+    param($Row)
+    if ($null -eq $Row) { return '' }
+    if ($Row.PSObject.Properties.Name -contains 'RowId' -and -not [string]::IsNullOrWhiteSpace([string]$Row.RowId)) {
+        return [string]$Row.RowId
+    }
+    $parts = @(
+        [string]$Row.Customer
+        [string]$Row.Serial
+        [string]$Row.AssetNumber
+        [string]$Row.Ip
+        [string]$Row.IpRaw
+        [string]$Row.Model
+        [string]$Row.SystemName
+    )
+    return ($parts -join '|').ToLowerInvariant()
+}
+
+function Set-QmMpsRowUsbFlags {
+    param($Row)
+    if ($null -eq $Row) { return $null }
+    $ipRaw = ''
+    if ($Row.PSObject.Properties.Name -contains 'IpRaw') { $ipRaw = [string]$Row.IpRaw }
+    $connType = ''
+    if ($Row.PSObject.Properties.Name -contains 'ConnectionType') { $connType = [string]$Row.ConnectionType }
+    $connStatus = ''
+    if ($Row.PSObject.Properties.Name -contains 'ConnectionStatus') { $connStatus = [string]$Row.ConnectionStatus }
+    $isUsb = (Test-QmMpsUsbMarker $ipRaw) -or (Test-QmMpsUsbMarker $connType)
+    $usbConnected = $false
+    if ($isUsb) { $usbConnected = Test-QmMpsUsbConnectedStatus $connStatus }
+    $hasIp = $false
+    if ($Row.PSObject.Properties.Name -contains 'HasIp') { $hasIp = [bool]$Row.HasIp }
+    elseif ($Row.PSObject.Properties.Name -contains 'Ip') {
+        $hasIp = -not [string]::IsNullOrWhiteSpace((ConvertTo-QmIpv4Address ([string]$Row.Ip)))
+    }
+    $classification = ''
+    if ($isUsb -and -not $usbConnected) { $classification = 'usb' }
+    elseif (-not $hasIp -and -not $isUsb) { $classification = 'noip' }
+    $Row | Add-Member -NotePropertyName IsUsb -NotePropertyValue $isUsb -Force
+    $Row | Add-Member -NotePropertyName UsbConnected -NotePropertyValue $usbConnected -Force
+    $Row | Add-Member -NotePropertyName Classification -NotePropertyValue $classification -Force
+    return $Row
+}
+
+function Get-QmMpsRowClassification {
+    param($Row)
+    if ($null -eq $Row) { return '' }
+    if ($Row.PSObject.Properties.Name -contains 'Status') {
+        $kind = Get-QmImportHighlightKind $Row
+        if ($kind) { return $kind }
+        if ($Row.PSObject.Properties.Name -contains 'Classification' -and [string]$Row.Classification) {
+            return [string]$Row.Classification
+        }
+        return ''
+    }
+    if ($Row.PSObject.Properties.Name -contains 'IsUsb' -and $Row.PSObject.Properties.Name -contains 'Classification') {
+        return [string]$Row.Classification
+    }
+    $fresh = Set-QmMpsRowUsbFlags $Row
+    return [string]$fresh.Classification
+}
+
+function Get-QmMpsAttentionRank {
+    param($Row)
+    switch (Get-QmMpsRowClassification $Row) {
+        'usb'  { return 0 }
+        'noip' { return 1 }
+        default { return 2 }
+    }
+}
+
+function Sort-QmMpsRowsByAttention {
+    param($Rows)
+    $list = ConvertTo-QmObjectList $Rows
+    if ($list.Count -le 1) {
+        $only = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $list) { $only.Add($item) }
+        return ,$only
+    }
+    $indexed = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $indexed.Add([pscustomobject]@{
+            Index = $i
+            Rank  = (Get-QmMpsAttentionRank $list[$i])
+            Row   = $list[$i]
+        })
+    }
+    $sorted = New-Object System.Collections.Generic.List[object]
+    foreach ($item in ($indexed | Sort-Object Rank, Index)) {
+        $sorted.Add($item.Row)
+    }
+    return ,$sorted
+}
+
+function Get-QmMpsAttentionCounts {
+    param($Rows)
+    $list = ConvertTo-QmObjectList $Rows
+    $noIp = 0
+    $usbSetup = 0
+    $usbNotConnected = 0
+    foreach ($r in $list) {
+        $flags = Set-QmMpsRowUsbFlags $r
+        if ($flags.IsUsb) {
+            $usbSetup++
+            if (-not $flags.UsbConnected) { $usbNotConnected++ }
+        }
+        $cls = [string]$flags.Classification
+        if ($cls -eq 'noip') { $noIp++ }
+    }
+    return [pscustomobject]@{
+        Total            = $list.Count
+        NoIp             = $noIp
+        UsbSetup         = $usbSetup
+        UsbNotConnected  = $usbNotConnected
+    }
+}
+
+function Get-QmMpsSummaryStripText {
+    param($Rows)
+    $c = Get-QmMpsAttentionCounts $Rows
+    return ("Imported: {0} items | No IP: {1} | USB setup: {2} ({3} not connected)" -f $c.Total, $c.NoIp, $c.UsbSetup, $c.UsbNotConnected)
+}
+
+function Get-QmMpsLegendText {
+    return [pscustomobject]@{
+        NoIp = 'No IP address'
+        Usb  = 'USB printer not connected'
+    }
+}
+
 function Test-QmMpsImportRowUsb {
     param($Row)
     if ($null -eq $Row) { return $false }
-    if ($Row.HasIp) { return $false }
-    return (Test-QmMpsUsbNotConnected ([string]$Row.IpRaw))
+    $flags = Set-QmMpsRowUsbFlags $Row
+    return [bool]$flags.IsUsb
+}
+
+function Test-QmMpsImportRowUsbAttention {
+    param($Row)
+    if ($null -eq $Row) { return $false }
+    return ((Get-QmMpsRowClassification $Row) -eq 'usb')
+}
+
+function Test-QmEditedIpValid {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return [pscustomobject]@{ Ok = $true; Normalized = ''; Kind = 'empty'; Message = '' }
+    }
+    $t = $Value.Trim()
+    if (Test-QmMpsUsbMarker $t) {
+        return [pscustomobject]@{ Ok = $true; Normalized = $t; Kind = 'usb'; Message = '' }
+    }
+    if (Test-QmIpv4Address $t) {
+        $ip = ConvertTo-QmIpv4Address $t
+        return [pscustomobject]@{ Ok = $true; Normalized = $ip; Kind = 'ip'; Message = '' }
+    }
+    return [pscustomobject]@{
+        Ok = $false
+        Normalized = $t
+        Kind = 'invalid'
+        Message = 'IP must be blank, a valid IPv4 address, or a USB marker (for example USB).'
+    }
+}
+
+function Update-QmMpsImportRow {
+    param(
+        $Import,
+        [string]$RowKey,
+        [hashtable]$Fields
+    )
+    if (-not $Import -or -not $Import.Rows) { return $null }
+    $rows = New-Object System.Collections.Generic.List[object]
+    $updated = $null
+    foreach ($r in (ConvertTo-QmObjectList $Import.Rows)) {
+        $key = Get-QmMpsRowKey $r
+        if ($key -ne $RowKey) {
+            $rows.Add($r)
+            continue
+        }
+        $copy = [pscustomobject]@{
+            RowId             = $(if ($r.PSObject.Properties.Name -contains 'RowId' -and $r.RowId) { [string]$r.RowId } else { New-QmMpsRowId })
+            Customer          = [string]$r.Customer
+            CustomerCode      = [string]$r.CustomerCode
+            Brand             = [string]$r.Brand
+            Model             = [string]$r.Model
+            Serial            = [string]$r.Serial
+            AssetNumber       = [string]$r.AssetNumber
+            Ip                = [string]$r.Ip
+            IpRaw             = [string]$r.IpRaw
+            HasIp             = [bool]$r.HasIp
+            Contact           = [string]$r.Contact
+            SystemName        = [string]$r.SystemName
+            Office            = [string]$r.Office
+            Department        = [string]$r.Department
+            LastUpdate        = [string]$r.LastUpdate
+            DaysStale         = [string]$r.DaysStale
+            Total             = [string]$r.Total
+            Mono              = [string]$r.Mono
+            Color             = [string]$r.Color
+            ConnectionType    = $(if ($r.PSObject.Properties.Name -contains 'ConnectionType') { [string]$r.ConnectionType } else { '' })
+            ConnectionStatus  = $(if ($r.PSObject.Properties.Name -contains 'ConnectionStatus') { [string]$r.ConnectionStatus } else { '' })
+        }
+        if ($Fields.ContainsKey('Ip')) {
+            $check = Test-QmEditedIpValid ([string]$Fields['Ip'])
+            if (-not $check.Ok) { return [pscustomobject]@{ Ok = $false; Import = $Import; Row = $null; Message = $check.Message } }
+            if ($check.Kind -eq 'empty') {
+                $copy.Ip = ''
+                $copy.IpRaw = ''
+                $copy.HasIp = $false
+            } elseif ($check.Kind -eq 'usb') {
+                $copy.Ip = ''
+                $copy.IpRaw = $check.Normalized
+                $copy.HasIp = $false
+                if (-not $copy.ConnectionType) { $copy.ConnectionType = 'USB' }
+            } else {
+                $copy.Ip = $check.Normalized
+                $copy.IpRaw = $check.Normalized
+                $copy.HasIp = $true
+            }
+        }
+        foreach ($name in @('Customer','Brand','Model','Serial','AssetNumber','SystemName','ConnectionType','ConnectionStatus')) {
+            if ($Fields.ContainsKey($name)) { $copy.$name = ([string]$Fields[$name]).Trim() }
+        }
+        if ([string]::IsNullOrWhiteSpace($copy.Customer)) { $copy.Customer = 'Unnamed customer' }
+        [void](Set-QmMpsRowUsbFlags $copy)
+        $updated = $copy
+        $rows.Add($copy)
+    }
+    if (-not $updated) {
+        return [pscustomobject]@{ Ok = $false; Import = $Import; Row = $null; Message = 'That entry was not found in the imported list.' }
+    }
+    $sorted = Sort-QmMpsRowsByAttention $rows
+    $withIp = 0; $usb = 0; $noIp = 0
+    foreach ($r in $sorted) {
+        if ($r.HasIp) { $withIp++ }
+        elseif ($r.IsUsb) { $usb++ }
+        else { $noIp++ }
+    }
+    $rowArr = $sorted.ToArray()
+    $newImport = [pscustomobject]@{
+        SourceName       = [string]$Import.SourceName
+        SheetName        = [string]$Import.SheetName
+        SelectedCustomer = $(if ($Import.PSObject.Properties.Name -contains 'SelectedCustomer') { [string]$Import.SelectedCustomer } else { '' })
+        Rows             = $rowArr
+        Customers        = @(Get-QmMpsCustomerNames $rowArr)
+        SkippedBlank     = [int]$Import.SkippedBlank
+        WithIpCount      = $withIp
+        UsbCount         = $usb
+        NoIpCount        = $noIp
+        TotalRows        = $rowArr.Length
+        HeaderIndex      = $(if ($Import.PSObject.Properties.Name -contains 'HeaderIndex') { $Import.HeaderIndex } else { 0 })
+        Headers          = $(if ($Import.PSObject.Properties.Name -contains 'Headers') { @($Import.Headers) } else { @() })
+    }
+    return [pscustomobject]@{ Ok = $true; Import = $newImport; Row = $updated; Message = '' }
 }
 
 function ConvertTo-QmIpv4Address {
@@ -738,26 +1007,30 @@ function New-QmMpsImportRow {
     if ([string]::IsNullOrWhiteSpace($customer)) { $customer = 'Unnamed customer' }
     $last = Get-QmMpsCell $Row $Columns 'LastUpdate'
     if ($last) { $last = ConvertFrom-QmExcelDayNumber $last }
-    return [pscustomobject]@{
-        Customer     = $customer
-        CustomerCode = $code
-        Brand        = Get-QmMpsCell $Row $Columns 'Brand'
-        Model        = Get-QmMpsCell $Row $Columns 'Model'
-        Serial       = Get-QmMpsCell $Row $Columns 'Serial'
-        AssetNumber  = Get-QmMpsCell $Row $Columns 'AssetNumber'
-        Ip           = $ip
-        IpRaw        = $ipRaw
-        HasIp        = -not [string]::IsNullOrWhiteSpace($ip)
-        Contact      = Get-QmMpsCell $Row $Columns 'Contact'
-        SystemName   = Get-QmMpsCell $Row $Columns 'SystemName'
-        Office       = Get-QmMpsCell $Row $Columns 'Office'
-        Department   = Get-QmMpsCell $Row $Columns 'Department'
-        LastUpdate   = $last
-        DaysStale    = Get-QmMpsCell $Row $Columns 'DaysStale'
-        Total        = Get-QmMpsCell $Row $Columns 'Total'
-        Mono         = Get-QmMpsCell $Row $Columns 'Mono'
-        Color        = Get-QmMpsCell $Row $Columns 'Color'
+    $obj = [pscustomobject]@{
+        RowId             = New-QmMpsRowId
+        Customer          = $customer
+        CustomerCode      = $code
+        Brand             = Get-QmMpsCell $Row $Columns 'Brand'
+        Model             = Get-QmMpsCell $Row $Columns 'Model'
+        Serial            = Get-QmMpsCell $Row $Columns 'Serial'
+        AssetNumber       = Get-QmMpsCell $Row $Columns 'AssetNumber'
+        Ip                = $ip
+        IpRaw             = $ipRaw
+        HasIp             = -not [string]::IsNullOrWhiteSpace($ip)
+        Contact           = Get-QmMpsCell $Row $Columns 'Contact'
+        SystemName        = Get-QmMpsCell $Row $Columns 'SystemName'
+        Office            = Get-QmMpsCell $Row $Columns 'Office'
+        Department        = Get-QmMpsCell $Row $Columns 'Department'
+        LastUpdate        = $last
+        DaysStale         = Get-QmMpsCell $Row $Columns 'DaysStale'
+        Total             = Get-QmMpsCell $Row $Columns 'Total'
+        Mono              = Get-QmMpsCell $Row $Columns 'Mono'
+        Color             = Get-QmMpsCell $Row $Columns 'Color'
+        ConnectionType    = Get-QmMpsCell $Row $Columns 'ConnectionType'
+        ConnectionStatus  = Get-QmMpsCell $Row $Columns 'ConnectionStatus'
     }
+    return (Set-QmMpsRowUsbFlags $obj)
 }
 
 function Test-QmMpsRowEmpty {
@@ -784,13 +1057,16 @@ function ConvertTo-QmMpsImportRows {
         $line = @($TableRows[$i])
         if (Test-QmMpsRowEmpty $line) { $skippedBlank++; continue }
         $row = New-QmMpsImportRow $line $found.Columns
-        $hasAny = $row.HasIp -or $row.Serial -or $row.Model -or ($row.Customer -and $row.Customer -ne 'Unnamed customer') -or $row.CustomerCode -or $row.AssetNumber
+        $hasAny = $row.HasIp -or $row.Serial -or $row.Model -or ($row.Customer -and $row.Customer -ne 'Unnamed customer') -or $row.CustomerCode -or $row.AssetNumber -or $row.IsUsb
         if (-not $hasAny) { $skippedBlank++; continue }
         $rows.Add($row)
     }
-    $withIp = @($rows | Where-Object { $_.HasIp }).Count
-    $usb = @($rows | Where-Object { Test-QmMpsImportRowUsb $_ }).Count
-    $noIp = $rows.Count - $withIp - $usb
+    $withIp = 0; $usb = 0; $noIp = 0
+    foreach ($r in $rows) {
+        if ($r.HasIp) { $withIp++ }
+        elseif ($r.IsUsb) { $usb++ }
+        else { $noIp++ }
+    }
     return [pscustomobject]@{
         Rows          = $rows.ToArray()
         HeaderIndex   = [int]$found.Index
@@ -995,6 +1271,7 @@ function Get-QmMpsIpText {
 
 function ConvertTo-QmImportedReading {
     param($Row)
+    $flags = Set-QmMpsRowUsbFlags $Row
     $r = New-Object QuMeterSnmp.PrinterReading
     $r.Ip = [string]$Row.Ip
     $r.Model = [string]$Row.Model
@@ -1003,24 +1280,28 @@ function ConvertTo-QmImportedReading {
     $r.Mono = [string]$Row.Mono
     $r.Color = [string]$Row.Color
     $ipRaw = [string]$Row.IpRaw
-    $isUsb = Test-QmMpsImportRowUsb $Row
+    $cls = [string]$flags.Classification
     if ($Row.HasIp) {
         $r.Status = 'Imported'
-    } elseif ($isUsb) {
+    } elseif ($cls -eq 'usb') {
         $r.Status = (Get-QmMpsUsbStatus)
+    } elseif ($flags.IsUsb -and $flags.UsbConnected) {
+        $r.Status = 'Imported'
     } else {
         $r.Status = (Get-QmMpsNoIpStatus)
     }
     $r.SysDescr = [string]$Row.SystemName
-    if ($isUsb) {
-        if ($ipRaw -and $ipRaw.Trim() -ine 'USB') {
-            $r.ErrorMessage = "USB not connected ($ipRaw)"
+    if ($cls -eq 'usb') {
+        $label = $ipRaw
+        if (-not $label -and $flags.ConnectionType) { $label = [string]$Row.ConnectionType }
+        if ($label -and $label.Trim() -ine 'USB') {
+            $r.ErrorMessage = "USB not connected ($label)"
         } else {
             $r.ErrorMessage = 'USB not connected'
         }
-    } elseif (-not $Row.HasIp -and $ipRaw) {
+    } elseif (-not $Row.HasIp -and -not ($flags.IsUsb -and $flags.UsbConnected) -and $ipRaw) {
         $r.ErrorMessage = "No usable IP ($ipRaw)"
-    } elseif (-not $Row.HasIp) {
+    } elseif (-not $Row.HasIp -and -not ($flags.IsUsb -and $flags.UsbConnected)) {
         $r.ErrorMessage = 'No IP in the imported list'
     }
     if ($r.PSObject.Properties.Name -contains 'Customer' -or ($r | Get-Member -Name Customer -ErrorAction SilentlyContinue)) {
@@ -1035,12 +1316,22 @@ function ConvertTo-QmImportedReading {
         $r.LastUpdate = [string]$Row.LastUpdate
         $r.DaysStale = [string]$Row.DaysStale
     }
+    $r | Add-Member -NotePropertyName RowId -NotePropertyValue $(if ($Row.PSObject.Properties.Name -contains 'RowId') { [string]$Row.RowId } else { '' }) -Force
+    $r | Add-Member -NotePropertyName IpRaw -NotePropertyValue $ipRaw -Force
+    $r | Add-Member -NotePropertyName ConnectionType -NotePropertyValue $(if ($Row.PSObject.Properties.Name -contains 'ConnectionType') { [string]$Row.ConnectionType } else { '' }) -Force
+    $r | Add-Member -NotePropertyName ConnectionStatus -NotePropertyValue $(if ($Row.PSObject.Properties.Name -contains 'ConnectionStatus') { [string]$Row.ConnectionStatus } else { '' }) -Force
+    $r | Add-Member -NotePropertyName IsUsb -NotePropertyValue ([bool]$flags.IsUsb) -Force
+    $r | Add-Member -NotePropertyName UsbConnected -NotePropertyValue ([bool]$flags.UsbConnected) -Force
+    $r | Add-Member -NotePropertyName Classification -NotePropertyValue $cls -Force
     return $r
 }
 
 function Get-QmImportHighlightKind {
     param($Reading)
     if ($null -eq $Reading) { return '' }
+    if ($Reading.PSObject.Properties.Name -contains 'Classification' -and [string]$Reading.Classification) {
+        return [string]$Reading.Classification
+    }
     $status = [string]$Reading.Status
     if ($status -eq (Get-QmMpsUsbStatus)) { return 'usb' }
     if ($status -eq (Get-QmMpsNoIpStatus)) { return 'noip' }
@@ -1056,11 +1347,19 @@ function Get-QmImportHighlightBackColorArgb {
     }
 }
 
+function Get-QmImportHighlightForeColorArgb {
+    # Dark text on the soft yellow / soft red highlights for WCAG AA contrast.
+    return ,@(33, 37, 41)
+}
+
 function Get-QmImportIpDisplayText {
     param($Reading)
     if ($null -eq $Reading) { return '' }
     $kind = Get-QmImportHighlightKind $Reading
     if ($kind -eq 'usb') { return 'USB' }
+    if ($Reading.PSObject.Properties.Name -contains 'IsUsb' -and $Reading.IsUsb -and [string]::IsNullOrWhiteSpace([string]$Reading.Ip)) {
+        return 'USB'
+    }
     if ([string]::IsNullOrWhiteSpace([string]$Reading.Ip)) { return 'no IP' }
     return [string]$Reading.Ip
 }
@@ -1120,7 +1419,7 @@ function Merge-QmImportedReadings {
         }
         $merged.Add((ConvertTo-QmImportedReading $row))
     }
-    return ,$merged
+    return ,(Sort-QmMpsRowsByAttention $merged)
 }
 
 function New-QmMpsImportResult {
@@ -1256,38 +1555,59 @@ function Read-QmMpsImport {
         $customer = [string]$r.Customer
         if ([string]::IsNullOrWhiteSpace($customer)) { $customer = [string]$r.CustomerCode }
         if ([string]::IsNullOrWhiteSpace($customer)) { $customer = 'Unnamed customer' }
-        $rows.Add([pscustomobject]@{
-            Customer     = $customer
-            CustomerCode = [string]$r.CustomerCode
-            Brand        = [string]$r.Brand
-            Model        = [string]$r.Model
-            Serial       = [string]$r.Serial
-            AssetNumber  = [string]$r.AssetNumber
-            Ip           = $ip
-            IpRaw        = [string]$r.IpRaw
-            HasIp        = [bool](-not [string]::IsNullOrWhiteSpace($ip))
-            Contact      = [string]$r.Contact
-            SystemName   = [string]$r.SystemName
-            Office       = [string]$r.Office
-            Department   = [string]$r.Department
-            LastUpdate   = [string]$r.LastUpdate
-            DaysStale    = [string]$r.DaysStale
-            Total        = [string]$r.Total
-            Mono         = [string]$r.Mono
-            Color        = [string]$r.Color
-        })
+        $rowId = ''
+        if ($r.PSObject.Properties.Name -contains 'RowId') { $rowId = [string]$r.RowId }
+        if (-not $rowId) { $rowId = New-QmMpsRowId }
+        $ipRaw = [string]$r.IpRaw
+        if ([string]::IsNullOrWhiteSpace($ipRaw) -and $ip) { $ipRaw = $ip }
+        $connType = ''
+        if ($r.PSObject.Properties.Name -contains 'ConnectionType') { $connType = [string]$r.ConnectionType }
+        $connStatus = ''
+        if ($r.PSObject.Properties.Name -contains 'ConnectionStatus') { $connStatus = [string]$r.ConnectionStatus }
+        $built = [pscustomobject]@{
+            RowId             = $rowId
+            Customer          = $customer
+            CustomerCode      = [string]$r.CustomerCode
+            Brand             = [string]$r.Brand
+            Model             = [string]$r.Model
+            Serial            = [string]$r.Serial
+            AssetNumber       = [string]$r.AssetNumber
+            Ip                = $ip
+            IpRaw             = $ipRaw
+            HasIp             = [bool](-not [string]::IsNullOrWhiteSpace($ip))
+            Contact           = [string]$r.Contact
+            SystemName        = [string]$r.SystemName
+            Office            = [string]$r.Office
+            Department        = [string]$r.Department
+            LastUpdate        = [string]$r.LastUpdate
+            DaysStale         = [string]$r.DaysStale
+            Total             = [string]$r.Total
+            Mono              = [string]$r.Mono
+            Color             = [string]$r.Color
+            ConnectionType    = $connType
+            ConnectionStatus  = $connStatus
+        }
+        [void](Set-QmMpsRowUsbFlags $built)
+        $rows.Add($built)
     }
+    $withIp = 0; $usb = 0; $noIp = 0
+    foreach ($r in $rows) {
+        if ($r.HasIp) { $withIp++ }
+        elseif ($r.IsUsb) { $usb++ }
+        else { $noIp++ }
+    }
+    $rowArr = $rows.ToArray()
     return [pscustomobject]@{
         SourceName       = [string]$obj.sourceName
         SheetName        = [string]$obj.sheetName
         SelectedCustomer = [string]$obj.selectedCustomer
-        Rows             = $rows.ToArray()
-        Customers        = @(Get-QmMpsCustomerNames $rows)
+        Rows             = $rowArr
+        Customers        = @(Get-QmMpsCustomerNames $rowArr)
         SkippedBlank     = [int]$obj.skippedBlank
-        WithIpCount      = @($rows | Where-Object { $_.HasIp }).Count
-        UsbCount         = @($rows | Where-Object { Test-QmMpsImportRowUsb $_ }).Count
-        NoIpCount        = @($rows | Where-Object { -not $_.HasIp -and -not (Test-QmMpsImportRowUsb $_) }).Count
-        TotalRows        = $rows.Count
+        WithIpCount      = $withIp
+        UsbCount         = $usb
+        NoIpCount        = $noIp
+        TotalRows        = $rowArr.Length
     }
 }
 
