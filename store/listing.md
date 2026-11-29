@@ -4,7 +4,7 @@
 **Publisher:** QuSpace Studios (`QuSpace Studios LLC`)  
 **Store ID:** `9PDKLRNTBFZ7`  
 **Package Family Name:** `QuSpaceStudios.QuMeter_60dym0mcr3xcp`  
-**Version:** `2.2.7.0` (x64)  
+**Version:** `2.2.8.0` (x64)  
 
 ---
 

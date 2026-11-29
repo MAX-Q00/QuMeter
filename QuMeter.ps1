@@ -96,6 +96,7 @@ function Show-ActiveTabStatus {
 
 $settingsPath = Join-Path $data 'settings.json'
 $mappingPath  = Join-Path $data 'e-automate.mapping.json'
+$mpsImportMappingPath = Get-QmMpsImportMappingPath -DataDir $data
 $configPath   = Join-Path $data 'config.json'
 if (-not (Test-Path -LiteralPath $mappingPath)) {
     $packMap = Join-Path $app 'e-automate.mapping.json'
@@ -154,7 +155,7 @@ function Format-TipsBox($box) {
         'Excel workbook (Export Excel)','General CSV (Export results CSV)',
         'Responding IP list','Exclude IPs that are timing out',
         'Only show/include devices that are reporting serial numbers(Usually Only Printers)',
-        'Meter remarks','Custom column names / Advanced format','Scan tips','Tips',
+        'Meter remarks','Custom column names / Advanced format','Edit Import Mapping','Scan tips','Tips',
         'Tips - Automate','This tab is experimental','What it does','Getting meters into e-automate',
         'Output to a network share','This PC (Schedule tab)','Errors'
     )
@@ -454,6 +455,8 @@ $tipsBtn = New-B $scanCol '&Tips' 10 118 130 28
 Set-Acc $tipsBtn 'Tips'
 $editMap = New-B $scanCol (Get-QmEditExportMappingButtonText) 6 158 148 28
 Set-Acc $editMap (Get-QmEditExportMappingButtonText)
+$editImportMap = New-B $scanCol (Get-QmEditImportMappingButtonText) 6 188 148 28
+Set-Acc $editImportMap (Get-QmEditImportMappingButtonText)
 $f.AcceptButton = $scan
 
 $initialRemarks = 'Imported by QuMeter'
@@ -551,7 +554,7 @@ function Fit-FilterCheckboxes {
     }
     $need = 8
     if ($responded) { $need = $responded.Bottom + 8 }
-    if ($M.Height -ne $need) { $M.Height = [math]::Max(220, $need) }
+    if ($M.Height -ne $need) { $M.Height = [math]::Max(236, $need) }
 }
 function Update-SettingsHostHeight {
     if (-not $settingsHost -or -not $M -or -not $settingsFlow) { return }
@@ -595,6 +598,9 @@ Paste IPs, ranges (10.0.1.1-10.0.1.50 or 10.0.1.1-50) or CIDR (10.0.1.0/24), set
 
 Import list (MPS)
 Click Import list (MPS)... under Scan to load an MPS fleet report (.xlsx, .xlsm, or .csv). QuMeter reads the IP, customer, brand, model, serial, asset, connection type/status, and other columns, fills the results list, and stores that list until you import again. Older .xls files need to be saved as .xlsx first. After import (and after changing the customer filter), the list is sorted with USB-not-connected rows first (red), then no-IP rows (yellow), then the rest, keeping original order inside each group. A summary strip above the grid shows imported counts and a colour legend. Rows with no usable IP stay in the list (yellow, status No IP) and are not scanned. Rows marked USB (IP cell or Connection type) stay red unless Connection status explicitly says connected/online/ready/active/ok; connected USB rows are not highlighted. Those attention rows stay visible even when the serial-number filter is on. Blank rows are skipped. The imported list is saved in mps-import.json and comes back after you restart the app.
+
+Edit Import Mapping
+Click Edit Import Mapping... (under Import list (MPS)... and next to Edit Export Mapping...) to open mps-import.mapping.json in the QuMeter data folder, the same folder as settings.json. A Store install keeps that folder in %LOCALAPPDATA%\QuMeter. QuMeter creates the file if it is missing. Aliases you add are added to the built-in header names; deleting a built-in name from the file does not turn that column off. Matching ignores case and extra spaces. Example: under Ip, add Printer Network Id, save, then click Import list (MPS)... again so the new header is used. If the file is empty or not valid JSON, QuMeter keeps the built-in aliases and shows a one-line warning that names the file.
 
 Edit an imported entry
 Select exactly one row, then click Edit..., press Enter, choose Edit entry... on the right-click menu, or double-click a cell. Change IP, customer, brand, model, serial, asset, system name, connection type, and connection status. Leave IP blank for No IP, or enter USB for a USB marker. Invalid IPs are rejected and the list is unchanged. Edits are saved with the imported list. Editing is disabled while a scan is running or while the grid is showing merged scan results.
@@ -807,8 +813,10 @@ $importMps.Add_Click({
     if ($d.ShowDialog() -ne 'OK') { return }
     $script:lastMpsImportFolder = Split-Path -Parent $d.FileName
     try {
-        $imp = Import-QmMpsList -Path $d.FileName
+        $imp = Import-QmMpsList -Path $d.FileName -MappingPath $mpsImportMappingPath
     } catch {
+        $mapWarn = Get-QmMpsImportMappingWarning
+        if ($mapWarn) { Set-AppStatus $mapWarn ([Drawing.Color]::FromArgb(150, 90, 0)) }
         Msg $_.Exception.Message 'Warning'
         return
     }
@@ -817,6 +825,8 @@ $importMps.Add_Click({
         return
     }
     Apply-MpsImport $imp 'All customers'
+    $mapWarn = Get-QmMpsImportMappingWarning
+    if ($mapWarn) { Set-AppStatus $mapWarn ([Drawing.Color]::FromArgb(150, 90, 0)) }
 })
 $customerFilter.Add_SelectedIndexChanged({
     if ($script:updatingCustomerFilter) { return }
@@ -1280,6 +1290,12 @@ $copyIps.Add_Click({
 $responded.Add_TextChanged({ Update-CopyButton })
 Update-CopyButton
 $editMap.Add_Click({ Start-Process notepad.exe -ArgumentList "`"$mappingPath`"" })
+$editImportMap.Add_Click({
+    try {
+        Ensure-MpsImportMappingFile -Path $mpsImportMappingPath | Out-Null
+        Start-Process notepad.exe -ArgumentList "`"$mpsImportMappingPath`""
+    } catch { Msg $_.Exception.Message 'Warning' }
+})
 $editEntry.Add_Click({ Invoke-QmMpsEditSelectedEntry })
 $gridMenu = New-Object Windows.Forms.ContextMenuStrip
 $script:miEditEntry = $gridMenu.Items.Add('Edit entry...')
