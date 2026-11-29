@@ -22,6 +22,7 @@ Then export (e-automate is listed first, as recommended):
 - **Remarks**: an editable box on the Manual tab and the Automate Settings tab (default Imported by QuMeter). It is written to the e-automate Remarks column. Leave it empty for a blank field. Optional tokens, replaced per printer: {date} {time} {ip} {serial} {model}. Saved in settings.json and config.json (eaRemarks), so scheduled QuMeter Auto runs use the same text.
 - **Export results CSV**: the general scan record (date, time, IP, model, serial, meters, status, errors). Save dialogs open in the last export folder.
 - **Edit Export Mapping...** opens `e-automate.mapping.json` for custom column or meter-type names, or `"format": "advanced"`.
+- **Edit Import Mapping...** sits with **Import list (MPS)...** and **Edit Export Mapping...** on the Manual tab. It opens `mps-import.mapping.json` in the QuMeter data folder (the same folder as `settings.json`; `%LOCALAPPDATA%\QuMeter` for a Store install) and creates that file when it is missing. Aliases you add are added to QuMeter's built-in header names; they do not replace those built-ins, and matching ignores case and extra spaces. Example: add `Printer Network Id` under `Ip`, save, then import the fleet report again. An empty or invalid file is ignored, the built-in aliases are used, and QuMeter shows a one-line warning that names the file.
 
 The **Tips** panel on the right explains which file to use and how. It can be hidden and resized.
 
@@ -90,7 +91,7 @@ This app never writes to the e-automate database and never calls an e-automate o
 ## Files
 
 - `QuMeter.ps1` GUI · `QuMeterEngine.ps1` headless run · `QuMeterCore.ps1` config/schedule/status/version · `QuMeterUpdate.ps1` GitHub Releases updater · `QuSnmp.cs`/`QuSnmp.ps1` SNMP + CSV/Excel exports
-- `config.json` Automate settings (no secrets) · `settings.json` Manual tab · `mps-import.json` last MPS list import (created at runtime) · `e-automate.mapping.json` column mapping
+- `config.json` Automate settings (no secrets) · `settings.json` Manual tab · `mps-import.json` last MPS list import (created at runtime) · `mps-import.mapping.json` extra MPS header aliases (created in the data folder) · `e-automate.mapping.json` column mapping
 - `scripts/New-QuMeterReleasePackage.ps1` builds the release zip the updater expects · `scripts/Install-QuMeterShortcut.ps1` creates or refreshes the Desktop shortcut
 - `tests\` box tests (`Test-QuSnmp.ps1`, `Test-QuMeterCore.ps1`, `Test-QuMeterUpdate.ps1`, SNMP simulator)
 

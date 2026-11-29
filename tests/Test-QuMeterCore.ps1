@@ -974,6 +974,217 @@ try {
     $script:QmPackageProbeDone = $false
 }
 
+Write-Host '=== MPS import mapping ==='
+Assert-Eq (Get-QmEditImportMappingButtonText) 'Edit Import Mapping...' 'import mapping button text'
+$builtinMap = Get-QmMpsFieldMap
+$defaultMapping = Get-DefaultMpsImportMapping
+$defaultMap = Get-QmMpsFieldMap -Mapping $defaultMapping
+$builtinPairs = New-Object System.Collections.Generic.List[string]
+$defaultPairs = New-Object System.Collections.Generic.List[string]
+foreach ($k in @($builtinMap.Keys | Sort-Object)) { [void]$builtinPairs.Add("$k=$($builtinMap[$k])") }
+foreach ($k in @($defaultMap.Keys | Sort-Object)) { [void]$defaultPairs.Add("$k=$($defaultMap[$k])") }
+Assert-Eq ($defaultPairs -join "`n") ($builtinPairs -join "`n") 'default mapping equals built-in map'
+Assert-True ($defaultMapping.fields.ContainsKey('ConnectionType') -and $defaultMapping.fields.ContainsKey('ConnectionStatus')) 'default mapping includes connection fields'
+Assert-True (@($defaultMapping.fields.Ip) -contains 'network address') 'default mapping includes extended IP aliases'
+Assert-True ($defaultMapping.notes -match 'built-in' -and $defaultMapping.notes -match 'Printer Network Id') 'default notes explain additive aliases and give an example'
+$mapNames = @(Get-QmUserDataFileNamesForMigration)
+Assert-True ($mapNames -contains 'mps-import.mapping.json') 'import mapping file is in the user-data migration list'
+
+$mapRoot = Join-Path $tmp 'import-mapping'
+New-Item -ItemType Directory -Path $mapRoot -Force | Out-Null
+$mapData = Join-Path $mapRoot 'data'
+New-Item -ItemType Directory -Path $mapData -Force | Out-Null
+$prevMapData = $env:QUMETER_DATA_DIR
+try {
+    $env:QUMETER_DATA_DIR = $mapData
+    Assert-Eq (Get-QmMpsImportMappingPath) (Join-Path $mapData 'mps-import.mapping.json') 'mapping path resolves under the data dir'
+} finally {
+    if ($null -eq $prevMapData -or $prevMapData -eq '') { Remove-Item Env:\QUMETER_DATA_DIR -ErrorAction SilentlyContinue } else { $env:QUMETER_DATA_DIR = $prevMapData }
+}
+Assert-Eq (Get-QmMpsImportMappingPath -DataDir $mapData) (Join-Path $mapData 'mps-import.mapping.json') 'mapping path uses the data dir argument'
+
+$ensured = Ensure-MpsImportMappingFile -Path (Join-Path $mapData 'mps-import.mapping.json')
+Assert-True (Test-Path -LiteralPath $ensured) 'Ensure file creates a mapping when missing'
+$ensuredObj = Get-Content -LiteralPath $ensured -Raw -Encoding UTF8 | ConvertFrom-Json
+Assert-True ($null -ne $ensuredObj.fields.Ip -and $ensuredObj.notes) 'Ensure file writes valid JSON with notes and Ip aliases'
+$ensuredRead = Read-MpsImportMapping -Path $ensured
+$aliasMismatch = $false
+foreach ($field in @($defaultMapping.fields.Keys)) {
+    $want = (@(ConvertTo-QmMpsAliasList $defaultMapping.fields[$field]) -join '|')
+    $got = (@(ConvertTo-QmMpsAliasList $ensuredRead.fields[$field]) -join '|')
+    if ($want -ne $got) { $aliasMismatch = $true }
+}
+Assert-True (-not $aliasMismatch) 'Ensure file round-trips the built-in aliases'
+'{"notes":"keep-me","fields":{"Ip":["Printer Network Id"]}}' | Set-Content -LiteralPath $ensured -Encoding UTF8
+Ensure-MpsImportMappingFile -Path $ensured | Out-Null
+Assert-True ((Get-Content -LiteralPath $ensured -Raw -Encoding UTF8) -match 'keep-me') 'Ensure does not overwrite an existing mapping file'
+
+$customOnly = @{ notes = 'custom'; fields = @{ Ip = @('Printer Network Id') } }
+$csvCustom = "Printer Network Id,Serial Number,Customer`n192.0.2.15,SN0001,Sample Customer A"
+$csvBuiltin = "IP Address,Serial Number,Customer`n192.0.2.16,SN0001,Sample Customer A"
+$missingAlias = $false
+try { Import-QmMpsListFromCsvText -Text $csvCustom | Out-Null } catch { $missingAlias = $true; Assert-True ($_.Exception.Message -match 'no IP address column') 'without the custom alias the header is not an IP column' }
+Assert-True $missingAlias 'custom header is not recognized from built-ins alone'
+$impCustom = Import-QmMpsListFromCsvText -Text $csvCustom -Mapping $customOnly
+Assert-Eq $impCustom.Rows[0].Ip '192.0.2.15' 'custom Ip alias imports the address'
+Assert-Eq $impCustom.Rows[0].Serial 'SN0001' 'custom Ip alias still reads serial'
+Assert-Eq $impCustom.Rows[0].Customer 'Sample Customer A' 'custom Ip alias still reads customer'
+$impStillBuiltin = Import-QmMpsListFromCsvText -Text $csvBuiltin -Mapping $customOnly
+Assert-Eq $impStillBuiltin.Rows[0].Ip '192.0.2.16' 'custom alias is additive and built-in ip address still works'
+$spaced = @{ notes = 'case'; fields = @{ Ip = @('  Printer   Network Id  ') } }
+$csvCase = "printer network id,Serial Number,Customer`n192.0.2.17,SN0001,Sample Customer A"
+$impCase = Import-QmMpsListFromCsvText -Text $csvCase -Mapping $spaced
+Assert-Eq $impCase.Rows[0].Ip '192.0.2.17' 'alias match ignores case and extra spaces'
+
+$unknownPath = Join-Path $mapRoot 'unknown.json'
+@'
+{
+  "notes": "extra",
+  "fields": {
+    "Ip": ["Printer Network Id"],
+    "NotARealField": ["mystery header"]
+  }
+}
+'@ | Set-Content -LiteralPath $unknownPath -Encoding UTF8
+$unknownRead = Read-MpsImportMapping -Path $unknownPath
+Assert-True (-not $unknownRead.fields.ContainsKey('NotARealField')) 'unknown field is ignored'
+Assert-Eq (@(ConvertTo-QmMpsAliasList $unknownRead.fields.Ip) -join '|') 'Printer Network Id' 'known field aliases are kept when an unknown field is present'
+$csvUnknown = "mystery header,Serial Number,Customer`n192.0.2.18,SN0001,Sample Customer A"
+$unknownThrew = $false
+try { Import-QmMpsListFromCsvText -Text $csvUnknown -MappingPath $unknownPath | Out-Null } catch { $unknownThrew = $true; Assert-True ($_.Exception.Message -match 'no IP address column') 'unknown field is not used as an IP column' }
+Assert-True $unknownThrew 'unknown header does not satisfy the IP column requirement'
+$impUnknownOk = Import-QmMpsListFromCsvText -Text $csvCustom -MappingPath $unknownPath
+Assert-Eq $impUnknownOk.Rows[0].Ip '192.0.2.15' 'known custom alias still works beside an unknown field'
+Assert-Eq (Get-QmMpsImportMappingWarning) '' 'a valid mapping file does not warn'
+
+$badPath = Join-Path $mapRoot 'bad.json'
+'not json {' | Set-Content -LiteralPath $badPath -Encoding UTF8
+$badThrew = $false
+$impBad = $null
+try { $impBad = Import-QmMpsListFromCsvText -Text $csvBuiltin -MappingPath $badPath } catch { $badThrew = $true }
+Assert-True (-not $badThrew) 'malformed JSON falls back to defaults without throwing'
+Assert-Eq $impBad.Rows[0].Ip '192.0.2.16' 'malformed JSON still imports with built-in aliases'
+$badWarn = Get-QmMpsImportMappingWarning
+Assert-True ($badWarn -and ($badWarn -match [regex]::Escape($badPath)) -and ($badWarn -notmatch "`n")) 'malformed JSON warning names the file on one line'
+$emptyPath = Join-Path $mapRoot 'empty.json'
+[System.IO.File]::WriteAllText($emptyPath, '   ')
+$emptyThrew = $false
+try { Import-QmMpsListFromCsvText -Text $csvBuiltin -MappingPath $emptyPath | Out-Null } catch { $emptyThrew = $true }
+Assert-True (-not $emptyThrew) 'empty mapping file falls back without throwing'
+Assert-True ((Get-QmMpsImportMappingWarning) -match [regex]::Escape($emptyPath)) 'empty mapping file warning names the file'
+$blankObj = Join-Path $mapRoot 'blank-object.json'
+'{}' | Set-Content -LiteralPath $blankObj -Encoding UTF8
+$blankThrew = $false
+try { Import-QmMpsListFromCsvText -Text $csvBuiltin -MappingPath $blankObj | Out-Null } catch { $blankThrew = $true }
+Assert-True (-not $blankThrew) 'empty JSON object falls back without throwing'
+Assert-True ((Get-QmMpsImportMappingWarning) -match [regex]::Escape($blankObj)) 'empty JSON object warning names the file'
+
+$quoteMap = Get-DefaultMpsImportMapping
+$quoteMap.fields.Ip = @('Printer "Network" Id')
+$quotePath = Join-Path $mapRoot 'quote.json'
+Save-MpsImportMapping -Mapping $quoteMap -Path $quotePath
+$quoteRead = Read-MpsImportMapping -Path $quotePath
+Assert-True ((@(ConvertTo-QmMpsAliasList $quoteRead.fields.Ip) -contains 'Printer "Network" Id')) 'Save then Read keeps an alias that contains quotes'
+
+$rng = New-Object System.Random 2288
+$knownFields = @($defaultMapping.fields.Keys | Sort-Object)
+$roundOk = $true
+$roundDetail = ''
+for ($trial = 1; $trial -le 25; $trial++) {
+    $mapping = Get-DefaultMpsImportMapping
+    $mapping.notes = "trial $trial"
+    foreach ($field in $knownFields) {
+        $n = 1 + $rng.Next(0, 4)
+        $aliases = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $n; $i++) {
+            $wordCount = 1 + $rng.Next(0, 3)
+            $words = @()
+            for ($w = 0; $w -lt $wordCount; $w++) {
+                $len = 2 + $rng.Next(0, 6)
+                $chars = New-Object System.Text.StringBuilder
+                for ($c = 0; $c -lt $len; $c++) { [void]$chars.Append([char](97 + $rng.Next(0, 26))) }
+                $words += $chars.ToString()
+            }
+            [void]$aliases.Add(($words -join ' '))
+        }
+        $mapping.fields[$field] = @($aliases.ToArray())
+    }
+    $roundPath = Join-Path $mapRoot ("round-{0}.json" -f $trial)
+    Save-MpsImportMapping -Mapping $mapping -Path $roundPath
+    $loaded = Read-MpsImportMapping -Path $roundPath
+    $again = Read-MpsImportMapping -Path $roundPath
+    if ([string]$loaded.notes -ne [string]$mapping.notes) { $roundOk = $false; $roundDetail = "trial $trial notes"; break }
+    foreach ($field in $knownFields) {
+        $want = (@(ConvertTo-QmMpsAliasList $mapping.fields[$field]) -join '|')
+        $got = (@(ConvertTo-QmMpsAliasList $loaded.fields[$field]) -join '|')
+        $gotAgain = (@(ConvertTo-QmMpsAliasList $again.fields[$field]) -join '|')
+        if ($want -ne $got -or $got -ne $gotAgain) { $roundOk = $false; $roundDetail = "trial $trial $field"; break }
+    }
+    if (-not $roundOk) { break }
+}
+Assert-True $roundOk "Save then Read keeps random alias lists for 25 seeded trials ($roundDetail)"
+
+$usbCsv = "IP Address,Customer,Serial Number,Connection Type,Connection Status`n192.0.2.21,Sample Customer A,SN0001,USB,`n"
+$usbMap = Get-DefaultMpsImportMapping
+$usbMap.fields.Ip = @(@(ConvertTo-QmMpsAliasList $usbMap.fields.Ip) + @('Printer Network Id'))
+$impUsbMap = Import-QmMpsListFromCsvText -Text $usbCsv -Mapping $usbMap
+Assert-Eq $impUsbMap.Rows[0].Ip '192.0.2.21' 'custom mapping still reads a built-in IP column'
+Assert-Eq $impUsbMap.Rows[0].ConnectionType 'USB' 'custom mapping does not disturb Connection type'
+Assert-True ($impUsbMap.Rows[0].IsUsb) 'custom mapping still flags a USB connection'
+Assert-Eq (Get-QmMpsRowClassification $impUsbMap.Rows[0]) 'usb' 'custom mapping still classifies USB rows'
+$usbKey = Get-QmMpsRowKey $impUsbMap.Rows[0]
+$usbEdit = Update-QmMpsImportRow -Import $impUsbMap -RowKey $usbKey -Fields @{ Ip = '192.0.2.22'; Customer = 'Sample Customer A'; Brand = 'Brand A'; Model = 'Model A'; Serial = 'SN0001'; AssetNumber = 'A1'; SystemName = 'host-a'; ConnectionType = 'USB'; ConnectionStatus = '' }
+Assert-True $usbEdit.Ok 'edit-dialog helper still accepts a row imported with a custom mapping'
+Assert-Eq $usbEdit.Row.Ip '192.0.2.22' 'edit-dialog helper updates IP'
+Assert-Eq $usbEdit.Row.ConnectionType 'USB' 'edit-dialog helper keeps Connection type'
+Assert-Eq $usbEdit.Row.ConnectionStatus '' 'edit-dialog helper keeps Connection status'
+Assert-True $usbEdit.Row.IsUsb 'edit-dialog helper still sets the USB flag'
+
+$xlsxMapRows = New-Object System.Collections.Generic.List[object]
+Add-QuXlsxRow $xlsxMapRows @('Title')
+Add-QuXlsxRow $xlsxMapRows @('Printer Network Id','Serial Number','Customer','Connection Type','Connection Status')
+Add-QuXlsxRow $xlsxMapRows @('192.0.2.40','SN0001','Sample Customer A','Network','Connected')
+$xlsxNotes = New-Object System.Collections.Generic.List[object]
+Add-QuXlsxRow $xlsxNotes @('Notes')
+Add-QuXlsxRow $xlsxNotes @('nothing to import')
+$xlsxMapPath = Join-Path $mapRoot 'custom-header.xlsx'
+Write-QuXlsx -Path $xlsxMapPath -Sheets @(
+    @{ Name = 'Notes'; Rows = $xlsxNotes.ToArray() }
+    @{ Name = 'Fleet'; Rows = $xlsxMapRows.ToArray() }
+)
+$xlsxMap = @{ notes = 'xlsx'; fields = @{ Ip = @('Printer Network Id') } }
+$impXlsxMap = Import-QmMpsList -Path $xlsxMapPath -Mapping $xlsxMap
+Assert-Eq $impXlsxMap.SheetName 'Fleet' 'xlsx import uses the sheet that matches the custom alias'
+Assert-Eq $impXlsxMap.Rows[0].Ip '192.0.2.40' 'xlsx import reads an IP from the custom alias'
+Assert-Eq $impXlsxMap.Rows[0].ConnectionType 'Network' 'xlsx import still reads Connection type'
+Assert-Eq $impXlsxMap.Rows[0].ConnectionStatus 'Connected' 'xlsx import still reads Connection status'
+Assert-True (-not $impXlsxMap.Rows[0].IsUsb) 'a network connection is not marked USB'
+
+$seedLegacy = Join-Path $mapRoot 'legacy'
+$seedData = Join-Path $mapRoot 'seed-data'
+$seedApp = Join-Path $mapRoot 'seed-app'
+New-Item -ItemType Directory -Path $seedLegacy -Force | Out-Null
+New-Item -ItemType Directory -Path $seedData -Force | Out-Null
+New-Item -ItemType Directory -Path $seedApp -Force | Out-Null
+'{"notes":"legacy-import","fields":{"Ip":["Printer Network Id"]}}' | Set-Content (Join-Path $seedLegacy 'mps-import.mapping.json') -Encoding UTF8
+$prevSeed = $env:QUMETER_DATA_DIR
+try {
+    $env:QUMETER_DATA_DIR = $seedData
+    $null = Initialize-QmDataDir -AppDir $seedApp -DataDir $seedData -LegacyRoots @($seedLegacy)
+    $migrated = Get-Content (Join-Path $seedData 'mps-import.mapping.json') -Raw -Encoding UTF8
+    Assert-True ($migrated -match 'legacy-import') 'legacy import mapping is migrated and not replaced by the generated default'
+    $freshData = Join-Path $mapRoot 'fresh-data'
+    New-Item -ItemType Directory -Path $freshData -Force | Out-Null
+    $env:QUMETER_DATA_DIR = $freshData
+    $null = Initialize-QmDataDir -AppDir $seedApp -DataDir $freshData -LegacyRoots @()
+    $freshFile = Join-Path $freshData 'mps-import.mapping.json'
+    Assert-True (Test-Path -LiteralPath $freshFile) 'data dir init creates an import mapping file when none exists'
+    $freshObj = Get-Content -LiteralPath $freshFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-True ($freshObj.notes -match 'built-in') 'generated import mapping documents built-in aliases'
+} finally {
+    if ($null -eq $prevSeed -or $prevSeed -eq '') { Remove-Item Env:\QUMETER_DATA_DIR -ErrorAction SilentlyContinue } else { $env:QUMETER_DATA_DIR = $prevSeed }
+}
+
 Write-Host ''
 Write-Host "Results: $($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) { exit 1 }

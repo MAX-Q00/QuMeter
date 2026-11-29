@@ -5,7 +5,7 @@
 $script:QmCoreRoot = $PSScriptRoot
 if (-not $script:QmCoreRoot) { $script:QmCoreRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
 # Single source of truth for the app version. Bump this before tagging a GitHub release.
-$script:QmVersion = '2.2.7'
+$script:QmVersion = '2.2.8'
 $script:QmPublisher = 'QuSpace Studios LLC'
 $script:QmProductName = 'QuMeter'
 $script:QmCopyrightYear = '2026'
@@ -112,7 +112,7 @@ function Get-QmDataDir {
 }
 
 function Get-QmUserDataFileNamesForMigration {
-    @('settings.json', 'config.json', 'devices.txt', 'mps-import.json', 'e-automate.mapping.json')
+    @('settings.json', 'config.json', 'devices.txt', 'mps-import.json', 'e-automate.mapping.json', 'mps-import.mapping.json')
 }
 
 function Get-QmLegacyDataRoots {
@@ -173,6 +173,10 @@ function Initialize-QmDataDir {
         if (Test-Path -LiteralPath $srcMap) {
             Copy-Item -LiteralPath $srcMap -Destination $destMap -Force
         }
+    }
+    $importMap = Get-QmMpsImportMappingPath -DataDir $DataDir
+    if (-not (Test-Path -LiteralPath $importMap)) {
+        try { Ensure-MpsImportMappingFile -Path $importMap | Out-Null } catch { }
     }
     return $DataDir
 }
@@ -561,10 +565,9 @@ function ConvertTo-QmMpsHeaderKey {
     return $s.Trim()
 }
 
-function Get-QmMpsFieldMap {
-    # Known MPS / fleet-report header aliases. Keys are Normalize-QmMpsHeader results.
-    $map = @{}
-    $pairs = @{
+function Get-QmMpsBuiltinFieldAliases {
+    # Fresh table each call so callers cannot mutate the built-in alias lists.
+    return @{
         CustomerCode = @(
             'customer code', 'customercode', 'cust code', 'account code', 'customer id',
             'account id', 'cust id', 'customer no', 'customer number', 'account number'
@@ -613,15 +616,191 @@ function Get-QmMpsFieldMap {
         )
         ConnectionStatus = @('connection status', 'status', 'device status', 'state')
     }
-    foreach ($field in $pairs.Keys) {
-        foreach ($alias in $pairs[$field]) { $map[$alias] = $field }
+}
+
+function Get-QmMpsImportMappingNotes {
+    return 'Header aliases for Import list (MPS). Aliases listed under a field are added to QuMeter''s built-in aliases for that field; they do not replace the built-ins, so removing a default name cannot turn off USB or IP detection. Matching ignores case and extra spaces. Unknown field names are ignored. Example: add "Printer Network Id" under Ip. Save this file, then re-import the fleet report.'
+}
+
+function Get-DefaultMpsImportMapping {
+    $src = Get-QmMpsBuiltinFieldAliases
+    $fields = @{}
+    foreach ($field in @($src.Keys)) {
+        $fields[$field] = @(ConvertTo-QmMpsAliasList $src[$field])
+    }
+    return @{
+        notes  = (Get-QmMpsImportMappingNotes)
+        fields = $fields
+    }
+}
+
+function Get-QmMpsImportMappingPath {
+    param([string]$DataDir)
+    if ([string]::IsNullOrWhiteSpace($DataDir)) { $DataDir = Get-QmDataDir }
+    return (Join-Path $DataDir 'mps-import.mapping.json')
+}
+
+function Get-QmMpsImportMappingWarning {
+    return [string]$script:QmMpsImportMappingWarning
+}
+
+function ConvertTo-QmMpsAliasList {
+    param($Value)
+    $list = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Value) { return @() }
+    if ($Value -is [string]) {
+        $t = $Value.Trim()
+        if ($t) { $list.Add($t) }
+        return @($list.ToArray())
+    }
+    foreach ($item in @($Value)) {
+        if ($null -eq $item) { continue }
+        if ($item -is [string]) {
+            $t = $item.Trim()
+            if ($t) { $list.Add($t) }
+            continue
+        }
+        if (($item -is [System.Collections.IEnumerable]) -and -not ($item -is [string])) {
+            foreach ($inner in @($item)) {
+                if ($null -eq $inner) { continue }
+                $t = "$inner".Trim()
+                if ($t) { $list.Add($t) }
+            }
+            continue
+        }
+        $t = "$item".Trim()
+        if ($t) { $list.Add($t) }
+    }
+    return @($list.ToArray())
+}
+
+function ConvertTo-QmJsonString {
+    param([string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    $s = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n').Replace("`t", '\t')
+    return '"' + $s + '"'
+}
+
+function Save-MpsImportMapping {
+    param([hashtable]$Mapping, [string]$Path)
+    if (-not $Mapping) { $Mapping = Get-DefaultMpsImportMapping }
+    $known = @((Get-QmMpsBuiltinFieldAliases).Keys | Sort-Object)
+    $srcFields = $Mapping['fields']
+    $fieldLines = New-Object System.Collections.Generic.List[string]
+    foreach ($field in $known) {
+        $raw = $null
+        if ($srcFields -and ($srcFields.ContainsKey($field))) { $raw = $srcFields[$field] }
+        $aliases = @(ConvertTo-QmMpsAliasList $raw)
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($alias in $aliases) { [void]$parts.Add((ConvertTo-QmJsonString $alias)) }
+        [void]$fieldLines.Add(('    ' + (ConvertTo-QmJsonString $field) + ': [' + ($parts -join ', ') + ']'))
+    }
+    $notes = ''
+    if ($Mapping.ContainsKey('notes')) { $notes = [string]$Mapping['notes'] }
+    $json = "{`r`n  `"notes`": $(ConvertTo-QmJsonString $notes),`r`n  `"fields`": {`r`n" + ($fieldLines -join ",`r`n") + "`r`n  }`r`n}`r`n"
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $utf8 = New-Object System.Text.UTF8Encoding $true
+    [System.IO.File]::WriteAllText($Path, $json, $utf8)
+}
+
+function Ensure-MpsImportMappingFile {
+    param([string]$Path)
+    if (-not $Path) { return $null }
+    if (Test-Path -LiteralPath $Path) { return $Path }
+    Save-MpsImportMapping -Mapping (Get-DefaultMpsImportMapping) -Path $Path
+    return $Path
+}
+
+function Read-MpsImportMapping {
+    param([string]$Path)
+    $script:QmMpsImportMappingWarning = $null
+    $fallback = Get-DefaultMpsImportMapping
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $fallback }
+    $warn = "Import mapping file could not be used and was ignored: $Path"
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            $script:QmMpsImportMappingWarning = $warn
+            return $fallback
+        }
+        $raw = $text | ConvertFrom-Json
+    } catch {
+        $script:QmMpsImportMappingWarning = $warn
+        return $fallback
+    }
+    if ($null -eq $raw -or $raw -isnot [System.Management.Automation.PSCustomObject]) {
+        $script:QmMpsImportMappingWarning = $warn
+        return $fallback
+    }
+    $propNames = @($raw.PSObject.Properties | ForEach-Object { [string]$_.Name })
+    if ($propNames.Count -eq 0) {
+        $script:QmMpsImportMappingWarning = $warn
+        return $fallback
+    }
+    $map = @{
+        notes  = [string]$fallback.notes
+        fields = @{}
+    }
+    foreach ($field in @($fallback.fields.Keys)) {
+        $map.fields[$field] = @(ConvertTo-QmMpsAliasList $fallback.fields[$field])
+    }
+    if ($propNames -contains 'notes') { $map.notes = [string]$raw.notes }
+    if ($propNames -contains 'fields' -and $null -ne $raw.fields -and $raw.fields -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($prop in @($raw.fields.PSObject.Properties)) {
+            if (-not $fallback.fields.ContainsKey([string]$prop.Name)) { continue }
+            $map.fields[$prop.Name] = @(ConvertTo-QmMpsAliasList $prop.Value)
+        }
+    } elseif ($propNames -contains 'fields' -and $null -ne $raw.fields) {
+        $script:QmMpsImportMappingWarning = $warn
+        return $fallback
     }
     return $map
 }
 
+function Get-QmMpsFieldMap {
+    param([hashtable]$Mapping)
+    $builtin = Get-QmMpsBuiltinFieldAliases
+    $map = @{}
+    foreach ($field in $builtin.Keys) {
+        foreach ($alias in $builtin[$field]) { $map[$alias] = $field }
+    }
+    if (-not $Mapping -or -not $Mapping['fields']) { return $map }
+    $custom = $Mapping['fields']
+    foreach ($field in @($custom.Keys)) {
+        if (-not $builtin.ContainsKey([string]$field)) { continue }
+        $canon = $null
+        foreach ($builtAlias in @($builtin[$field])) {
+            if ($map.ContainsKey($builtAlias)) { $canon = $map[$builtAlias]; break }
+        }
+        if (-not $canon) { $canon = [string]$field }
+        foreach ($alias in @(ConvertTo-QmMpsAliasList $custom[$field])) {
+            $key = ConvertTo-QmMpsHeaderKey ([string]$alias)
+            if ($key -and -not $map.ContainsKey($key)) { $map[$key] = $canon }
+        }
+    }
+    return $map
+}
+
+function Resolve-QmMpsImportFieldMap {
+    param([hashtable]$FieldMap, [hashtable]$Mapping, [string]$MappingPath)
+    if ($FieldMap) { return $FieldMap }
+    if ($MappingPath -and -not $Mapping) {
+        $Mapping = Read-MpsImportMapping -Path $MappingPath
+        return (Get-QmMpsFieldMap -Mapping $Mapping)
+    }
+    if ($Mapping) { return (Get-QmMpsFieldMap -Mapping $Mapping) }
+    return (Get-QmMpsFieldMap)
+}
+
 function ConvertTo-QmMpsColumnIndex {
-    param([string[]]$Headers)
-    $map = Get-QmMpsFieldMap
+    param(
+        [string[]]$Headers,
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
+    )
+    $map = Resolve-QmMpsImportFieldMap -FieldMap $FieldMap -Mapping $Mapping -MappingPath $MappingPath
     $index = @{}
     for ($i = 0; $i -lt $Headers.Count; $i++) {
         $key = ConvertTo-QmMpsHeaderKey $Headers[$i]
@@ -643,13 +822,20 @@ function Test-QmMpsHeaderRow {
 }
 
 function Find-QmMpsHeaderRow {
-    param([object[]]$Rows, [int]$MaxScan = 80)
+    param(
+        [object[]]$Rows,
+        [int]$MaxScan = 80,
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
+    )
+    $resolved = Resolve-QmMpsImportFieldMap -FieldMap $FieldMap -Mapping $Mapping -MappingPath $MappingPath
     $limit = [math]::Min($Rows.Count, $MaxScan)
     $best = $null
     $bestScore = -1
     for ($i = 0; $i -lt $limit; $i++) {
         $headers = @($Rows[$i] | ForEach-Object { "$_" })
-        $idx = ConvertTo-QmMpsColumnIndex $headers
+        $idx = ConvertTo-QmMpsColumnIndex -Headers $headers -FieldMap $resolved
         if (-not (Test-QmMpsHeaderRow $idx)) { continue }
         $score = $idx.Keys.Count
         if ($idx.ContainsKey('Ip')) { $score += 10 }
@@ -1042,8 +1228,13 @@ function Test-QmMpsRowEmpty {
 }
 
 function ConvertTo-QmMpsImportRows {
-    param([object[]]$TableRows)
-    $found = Find-QmMpsHeaderRow -Rows $TableRows
+    param(
+        [object[]]$TableRows,
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
+    )
+    $found = Find-QmMpsHeaderRow -Rows $TableRows -FieldMap $FieldMap -Mapping $Mapping -MappingPath $MappingPath
     if (-not $found) {
         throw 'This file does not look like an MPS list. A header row with an IP column (or customer plus model/serial) was not found.'
     }
@@ -1426,9 +1617,12 @@ function New-QmMpsImportResult {
     param(
         [object[]]$TableRows,
         [string]$SourceName = '',
-        [string]$SheetName = ''
+        [string]$SheetName = '',
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
     )
-    $parsed = ConvertTo-QmMpsImportRows -TableRows $TableRows
+    $parsed = ConvertTo-QmMpsImportRows -TableRows $TableRows -FieldMap $FieldMap -Mapping $Mapping -MappingPath $MappingPath
     $customers = @(Get-QmMpsCustomerNames $parsed.Rows)
     return [pscustomobject]@{
         SourceName   = $SourceName
@@ -1448,15 +1642,27 @@ function New-QmMpsImportResult {
 function Import-QmMpsListFromCsvText {
     param(
         [Parameter(Mandatory)][string]$Text,
-        [string]$SourceName = 'memory.csv'
+        [string]$SourceName = 'memory.csv',
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
     )
+    if (-not $FieldMap) { $script:QmMpsImportMappingWarning = $null }
+    if (-not $FieldMap) {
+        $FieldMap = Resolve-QmMpsImportFieldMap -Mapping $Mapping -MappingPath $MappingPath
+    }
     $csv = ConvertFrom-QmCsvText -Text $Text
-    return (New-QmMpsImportResult -TableRows $csv.Rows -SourceName $SourceName)
+    return (New-QmMpsImportResult -TableRows $csv.Rows -SourceName $SourceName -FieldMap $FieldMap)
 }
 
 function Get-QmMpsSheetHeaderScore {
-    param([object[]]$Rows)
-    $found = Find-QmMpsHeaderRow -Rows $Rows
+    param(
+        [object[]]$Rows,
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
+    )
+    $found = Find-QmMpsHeaderRow -Rows $Rows -FieldMap $FieldMap -Mapping $Mapping -MappingPath $MappingPath
     if (-not $found) { return -1 }
     $score = @($found.Columns.Keys).Count
     if ($found.Columns.ContainsKey('Ip')) { $score += 10 }
@@ -1464,7 +1670,13 @@ function Get-QmMpsSheetHeaderScore {
 }
 
 function Import-QmMpsList {
-    param([Parameter(Mandatory)][string]$Path, [string]$SheetName = '')
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string]$SheetName = '',
+        [hashtable]$FieldMap,
+        [hashtable]$Mapping,
+        [string]$MappingPath
+    )
     if (-not (Test-Path -LiteralPath $Path)) { throw "File not found: $Path" }
     $ext = [System.IO.Path]::GetExtension($Path)
     if ($ext -and $ext.Equals('.xls', [StringComparison]::OrdinalIgnoreCase)) {
@@ -1474,6 +1686,8 @@ function Import-QmMpsList {
         throw 'Excel 97-2003 .xls files are not supported. Save the list as .xlsx or .csv and import that.'
     }
     $sourceName = [System.IO.Path]::GetFileName($Path)
+    if (-not $FieldMap) { $script:QmMpsImportMappingWarning = $null }
+    $FieldMap = Resolve-QmMpsImportFieldMap -FieldMap $FieldMap -Mapping $Mapping -MappingPath $MappingPath
     $isWorkbook = $ext -and (
         $ext.Equals('.xlsx', [StringComparison]::OrdinalIgnoreCase) -or
         $ext.Equals('.xlsm', [StringComparison]::OrdinalIgnoreCase)
@@ -1490,14 +1704,14 @@ function Import-QmMpsList {
                 $names = @($sheets | ForEach-Object { $_.Name }) -join ', '
                 throw "Sheet not found: $SheetName. Available sheets: $names"
             }
-            return (New-QmMpsImportResult -TableRows $chosen.Rows -SourceName $sourceName -SheetName ([string]$chosen.Name))
+            return (New-QmMpsImportResult -TableRows $chosen.Rows -SourceName $sourceName -SheetName ([string]$chosen.Name) -FieldMap $FieldMap)
         }
         $best = $null
         $bestScore = -1
         $tried = New-Object System.Collections.Generic.List[string]
         foreach ($sh in $sheets) {
             $tried.Add([string]$sh.Name)
-            $score = Get-QmMpsSheetHeaderScore -Rows @($sh.Rows)
+            $score = Get-QmMpsSheetHeaderScore -Rows @($sh.Rows) -FieldMap $FieldMap
             if ($score -gt $bestScore) {
                 $bestScore = $score
                 $best = $sh
@@ -1507,14 +1721,14 @@ function Import-QmMpsList {
             $names = ($tried.ToArray() -join ', ')
             throw "No MPS device list sheet was found. Sheets tried: $names. A sheet needs an IP column (or customer plus model/serial)."
         }
-        return (New-QmMpsImportResult -TableRows $best.Rows -SourceName $sourceName -SheetName ([string]$best.Name))
+        return (New-QmMpsImportResult -TableRows $best.Rows -SourceName $sourceName -SheetName ([string]$best.Name) -FieldMap $FieldMap)
     }
     try {
         $text = [System.IO.File]::ReadAllText($Path)
     } catch [System.IO.IOException] {
         throw 'Could not read the file (it may be locked by another program). Close it if it is open, then try again.'
     }
-    return (Import-QmMpsListFromCsvText -Text $text -SourceName $sourceName)
+    return (Import-QmMpsListFromCsvText -Text $text -SourceName $sourceName -FieldMap $FieldMap)
 }
 
 function Get-QmMpsImportPath {
@@ -1633,6 +1847,7 @@ function Get-QmAutomateExperimentalArgb { return @(0xB0, 0x00, 0x20) }
 function Get-QmPrimaryButtonArgb { return @(25, 135, 84) }
 function Get-QmImportMpsButtonText { return 'Import list (MPS)...' }
 function Get-QmEditExportMappingButtonText { return 'Edit Export Mapping...' }
+function Get-QmEditImportMappingButtonText { return 'Edit Import Mapping...' }
 function Get-QmScanProgressText([int]$Done, [int]$Total) {
     return ('{0} / {1} IPs' -f [math]::Max(0, [int]$Done), [math]::Max(0, [int]$Total))
 }
