@@ -5,7 +5,7 @@
 $script:QmCoreRoot = $PSScriptRoot
 if (-not $script:QmCoreRoot) { $script:QmCoreRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
 # Single source of truth for the app version. Bump this before tagging a GitHub release.
-$script:QmVersion = '2.2.8'
+$script:QmVersion = '2.2.9'
 $script:QmPublisher = 'QuSpace Studios LLC'
 $script:QmProductName = 'QuMeter'
 $script:QmCopyrightYear = '2026'
@@ -109,6 +109,88 @@ function Get-QmDataDir {
         return $d
     }
     return (Get-QmAppDir)
+}
+
+function Test-QmPathUnderRoot {
+    param([string]$Path, [string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Path) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+    $p = $Path.TrimEnd('\', '/')
+    $r = $Root.TrimEnd('\', '/')
+    if ([string]::Equals($p, $r, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $prefix = $r + '\'
+    return $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-QmIsSafeDialogDirectory {
+    # True only for an existing directory that is safe as a shell file-dialog starting folder.
+    # Unsafe: install tree under WindowsApps, Windows system dirs, Program Files, and MSIX
+    # virtualized package data (Packages\...\LocalCache or LocalState).
+    param([Parameter(Mandatory = $false)][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $norm = $Path.Trim().TrimEnd('\', '/')
+    if (-not $norm) { return $false }
+    try {
+        if (-not (Test-Path -LiteralPath $norm)) { return $false }
+        $item = Get-Item -LiteralPath $norm -ErrorAction Stop
+        if (-not $item.PSIsContainer) { return $false }
+    } catch {
+        return $false
+    }
+    $full = $norm
+    try { $full = $item.FullName.TrimEnd('\', '/') } catch { }
+
+    $cmp = $full.Replace('/', '\')
+    # Path-component checks (case-insensitive). Component boundaries avoid false positives
+    # like a user folder named "My Program Files Backup".
+    if ($cmp -match '(?i)(^|\\)WindowsApps(\\|$)') { return $false }
+    if ($cmp -match '(?i)(^|\\)Windows\\System32(\\|$)') { return $false }
+    if ($cmp -match '(?i)(^|\\)Windows\\SysWOW64(\\|$)') { return $false }
+    if ($cmp -match '(?i)(^|\\)Program Files( \(x86\))?(\\|$)') { return $false }
+
+    $win = $env:SystemRoot
+    if (-not $win) { $win = [Environment]::GetFolderPath('Windows') }
+    if ($win -and (Test-QmPathUnderRoot -Path $cmp -Root $win)) { return $false }
+
+    foreach ($pfName in @('ProgramFiles', 'ProgramFilesX86')) {
+        $pf = [Environment]::GetFolderPath($pfName)
+        if ($pf -and (Test-QmPathUnderRoot -Path $cmp -Root $pf)) { return $false }
+    }
+
+    if ($cmp -match '(?i)\\AppData\\Local\\Packages\\' -and ($cmp -match '(?i)\\LocalCache(\\|$)' -or $cmp -match '(?i)\\LocalState(\\|$)')) {
+        return $false
+    }
+    return $true
+}
+
+function Get-QmSafeDialogDirectory {
+    # First safe candidate among Preferred, DataDir\output, DataDir, Documents, Desktop, profile.
+    param(
+        [string]$Preferred,
+        [string]$DataDir
+    )
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Preferred)) { [void]$candidates.Add($Preferred.Trim()) }
+    if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
+        $dd = $DataDir.Trim()
+        [void]$candidates.Add((Join-Path $dd 'output'))
+        [void]$candidates.Add($dd)
+    }
+    foreach ($special in @('MyDocuments', 'Desktop')) {
+        try {
+            $sp = [Environment]::GetFolderPath($special)
+            if (-not [string]::IsNullOrWhiteSpace($sp)) { [void]$candidates.Add($sp) }
+        } catch { }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { [void]$candidates.Add($env:USERPROFILE) }
+
+    foreach ($c in $candidates) {
+        if (Test-QmIsSafeDialogDirectory -Path $c) { return $c.TrimEnd('\', '/') }
+    }
+    # Last resort: profile even if existence check failed earlier (still never return install/system paths).
+    $fallback = $env:USERPROFILE
+    if ([string]::IsNullOrWhiteSpace($fallback)) { $fallback = [Environment]::GetFolderPath('MyDocuments') }
+    if ([string]::IsNullOrWhiteSpace($fallback)) { $fallback = [Environment]::GetFolderPath('Desktop') }
+    return $fallback
 }
 
 function Get-QmUserDataFileNamesForMigration {
