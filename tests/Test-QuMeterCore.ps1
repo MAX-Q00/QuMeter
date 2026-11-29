@@ -484,23 +484,234 @@ $scan = New-Object QuMeterSnmp.PrinterReading
 $scan.Ip = '192.0.2.60'; $scan.Model = 'Live Model'; $scan.Serial = 'LIVE-SN'; $scan.Total = '12345'; $scan.Status = 'OK'
 $merged = Merge-QmImportedReadings -ScanReadings @($scan) -ImportRows $impX.Rows
 Assert-Eq $merged.Count 3 'merge keeps no-IP import rows and the other customer'
-Assert-Eq $merged[0].Customer 'Customer F' 'merge copies customer onto the scan result'
-Assert-Eq $merged[0].Model 'Live Model' 'scan model wins when present'
-Assert-Eq $merged[0].Total '12345' 'scan meters are kept'
-Assert-Eq $merged[0].SystemName 'host-f' 'imported system name is copied'
+$mergedScan = @($merged | Where-Object { $_.Ip -eq '192.0.2.60' -and $_.Status -eq 'OK' })[0]
+Assert-Eq $mergedScan.Customer 'Customer F' 'merge copies customer onto the scan result'
+Assert-Eq $mergedScan.Model 'Live Model' 'scan model wins when present'
+Assert-Eq $mergedScan.Total '12345' 'scan meters are kept'
+Assert-Eq $mergedScan.SystemName 'host-f' 'imported system name is copied'
 $noScan = @($merged | Where-Object { $_.Status -eq 'Imported' -or $_.Status -eq 'No IP' })
 Assert-Eq $noScan.Count 2 'unscanned import rows stay in the merged list'
+Assert-Eq (Get-QmMpsRowClassification $merged[0]) 'noip' 'merged list is attention-sorted (no-IP before scanned OK when no USB)'
 
 $reading = ConvertTo-QmImportedReading $imp.Rows[0]
 Assert-Eq $reading.Status 'Imported' 'imported row with an IP is marked Imported'
 Assert-Eq $reading.Customer 'Customer A' 'imported reading carries customer'
 $readingNo = ConvertTo-QmImportedReading $imp.Rows[3]
 Assert-Eq $readingNo.Status 'No IP' 'imported row without an IP is marked No IP'
+Assert-Eq (Get-QmImportHighlightKind $readingNo) 'noip' 'blank IP row highlights as noip'
+Assert-Eq ((Get-QmImportHighlightBackColorArgb 'noip') -join ',') '255,249,196' 'no-IP highlight is soft yellow'
 Assert-True (-not (Test-QmRespondedStatus 'Imported')) 'Imported does not count as a scan response'
 Assert-True (-not (Test-QmRespondedStatus 'No IP')) 'No IP does not count as a scan response'
 Assert-True (Test-QmRespondedStatus 'OK') 'OK still counts as a scan response'
 $ipText = Get-QuMeterRespondedIpText -Readings @($reading, $readingNo, $scan)
 Assert-Eq $ipText '192.0.2.60' 'Responding IPs ignores Imported and No IP rows'
+
+Assert-True (Test-QmMpsUsbNotConnected 'USB') 'USB alone is USB-not-connected'
+Assert-True (Test-QmMpsUsbNotConnected 'USB Not Connected') 'USB Not Connected phrase is detected'
+Assert-True (Test-QmMpsUsbNotConnected 'usb printer') 'USB token is case-insensitive'
+Assert-True (Test-QmMpsUsbMarker 'USB2') 'USB2 matches USB marker pattern'
+Assert-True (-not (Test-QmMpsUsbNotConnected '')) 'blank IP raw is not USB'
+Assert-True (-not (Test-QmMpsUsbNotConnected '192.0.2.10')) 'IPv4 is not USB'
+Assert-True (-not (Test-QmMpsUsbNotConnected 'bus')) 'bus alone is not USB'
+Assert-True (Test-QmMpsUsbConnectedStatus 'Connected') 'Connected status is treated as connected'
+Assert-True (Test-QmMpsUsbConnectedStatus 'online') 'online status is treated as connected'
+Assert-True (-not (Test-QmMpsUsbConnectedStatus '')) 'blank connection status is not connected'
+Assert-True (-not (Test-QmMpsUsbConnectedStatus 'offline')) 'offline is not a connected status'
+
+# Classification variants
+$rowNoIp = [pscustomobject]@{ RowId = 'r1'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = ''; HasIp = $false; ConnectionType = ''; ConnectionStatus = ''; Serial = 'SN0001'; Model = 'A' }
+[void](Set-QmMpsRowUsbFlags $rowNoIp)
+Assert-Eq (Get-QmMpsRowClassification $rowNoIp) 'noip' 'blank IP classifies as noip'
+$rowUsbNoStatus = [pscustomobject]@{ RowId = 'r2'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = 'USB'; HasIp = $false; ConnectionType = ''; ConnectionStatus = ''; Serial = 'SN0002'; Model = 'B' }
+[void](Set-QmMpsRowUsbFlags $rowUsbNoStatus)
+Assert-Eq (Get-QmMpsRowClassification $rowUsbNoStatus) 'usb' 'USB with no status classifies as usb'
+Assert-True $rowUsbNoStatus.IsUsb 'USB IpRaw sets IsUsb'
+Assert-True (-not $rowUsbNoStatus.UsbConnected) 'USB with no status is not connected'
+$rowUsbConnected = [pscustomobject]@{ RowId = 'r3'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = ''; HasIp = $false; ConnectionType = 'USB'; ConnectionStatus = 'Connected'; Serial = 'SN0003'; Model = 'C' }
+[void](Set-QmMpsRowUsbFlags $rowUsbConnected)
+Assert-Eq (Get-QmMpsRowClassification $rowUsbConnected) '' 'connected USB is not highlighted'
+Assert-True $rowUsbConnected.IsUsb 'ConnectionType USB sets IsUsb'
+Assert-True $rowUsbConnected.UsbConnected 'Connected status sets UsbConnected'
+$rowUsbNoIp = [pscustomobject]@{ RowId = 'r4'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = ''; HasIp = $false; ConnectionType = 'USB'; ConnectionStatus = ''; Serial = 'SN0004'; Model = 'D' }
+[void](Set-QmMpsRowUsbFlags $rowUsbNoIp)
+Assert-Eq (Get-QmMpsRowClassification $rowUsbNoIp) 'usb' 'USB with no IP and no status is red (usb), not yellow'
+$rowNormal = [pscustomobject]@{ RowId = 'r5'; Customer = 'Sample Customer A'; Ip = '192.0.2.10'; IpRaw = '192.0.2.10'; HasIp = $true; ConnectionType = ''; ConnectionStatus = ''; Serial = 'SN0005'; Model = 'E' }
+[void](Set-QmMpsRowUsbFlags $rowNormal)
+Assert-Eq (Get-QmMpsRowClassification $rowNormal) '' 'normal IP row has empty classification'
+
+# Stable sort: red, yellow, rest; original order inside each group
+$sortRows = @(
+    [pscustomobject]@{ RowId = 's1'; Customer = 'Sample Customer A'; Ip = '192.0.2.1'; IpRaw = '192.0.2.1'; HasIp = $true; ConnectionType = ''; ConnectionStatus = ''; Serial = 'N1'; Model = 'net1' }
+    [pscustomobject]@{ RowId = 's2'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = ''; HasIp = $false; ConnectionType = ''; ConnectionStatus = ''; Serial = 'Y1'; Model = 'yellow1' }
+    [pscustomobject]@{ RowId = 's3'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = 'USB'; HasIp = $false; ConnectionType = ''; ConnectionStatus = ''; Serial = 'R1'; Model = 'red1' }
+    [pscustomobject]@{ RowId = 's4'; Customer = 'Sample Customer A'; Ip = '192.0.2.2'; IpRaw = '192.0.2.2'; HasIp = $true; ConnectionType = ''; ConnectionStatus = ''; Serial = 'N2'; Model = 'net2' }
+    [pscustomobject]@{ RowId = 's5'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = ''; HasIp = $false; ConnectionType = ''; ConnectionStatus = ''; Serial = 'Y2'; Model = 'yellow2' }
+    [pscustomobject]@{ RowId = 's6'; Customer = 'Sample Customer A'; Ip = ''; IpRaw = ''; HasIp = $false; ConnectionType = 'USB'; ConnectionStatus = ''; Serial = 'R2'; Model = 'red2' }
+)
+foreach ($sr in $sortRows) { [void](Set-QmMpsRowUsbFlags $sr) }
+$sorted = (Sort-QmMpsRowsByAttention $sortRows).ToArray()
+Assert-Eq (($sorted | ForEach-Object { $_.Serial }) -join ',') 'R1,R2,Y1,Y2,N1,N2' 'stable attention sort is red, yellow, then rest'
+Assert-Eq $sorted[0].Serial 'R1' 'first red keeps original relative order'
+Assert-Eq $sorted[1].Serial 'R2' 'second red keeps original relative order'
+Assert-Eq $sorted[2].Serial 'Y1' 'first yellow keeps original relative order'
+
+$counts = Get-QmMpsAttentionCounts $sortRows
+Assert-Eq $counts.Total 6 'attention counts total'
+Assert-Eq $counts.NoIp 2 'attention counts no-IP (non-USB)'
+Assert-Eq $counts.UsbSetup 2 'attention counts USB setup'
+Assert-Eq $counts.UsbNotConnected 2 'attention counts USB not connected'
+Assert-Eq (Get-QmMpsSummaryStripText $sortRows) 'Imported: 6 items | No IP: 2 | USB setup: 2 (2 not connected)' 'summary strip text'
+$legend = Get-QmMpsLegendText
+Assert-Eq $legend.NoIp 'No IP address' 'legend no-IP text'
+Assert-Eq $legend.Usb 'USB printer not connected' 'legend USB text'
+
+$fore = Get-QmImportHighlightForeColorArgb
+$usbBg = Get-QmImportHighlightBackColorArgb 'usb'
+$noIpBg = Get-QmImportHighlightBackColorArgb 'noip'
+$usbContrast = Get-QmContrastRatio $fore[0] $fore[1] $fore[2] $usbBg[0] $usbBg[1] $usbBg[2]
+$noIpContrast = Get-QmContrastRatio $fore[0] $fore[1] $fore[2] $noIpBg[0] $noIpBg[1] $noIpBg[2]
+Assert-True ($usbContrast -ge 4.5) "dark text on USB red meets 4.5:1 (got $usbContrast)"
+Assert-True ($noIpContrast -ge 4.5) "dark text on no-IP yellow meets 4.5:1 (got $noIpContrast)"
+
+$csvUsb = @(
+    'Customer Description,Model,SerialNumber,Ip Address',
+    'Sample Customer A,Model USB,SN0001,USB',
+    'Sample Customer A,Model USB,SN0002,USB Not Connected',
+    'Sample Customer A,Model Net,SN0003,192.0.2.100',
+    'Sample Customer A,Model Bad,SN0004,not-an-ip',
+    'Sample Customer A,Model Blank,,'
+) -join "`n"
+$impUsb = Import-QmMpsListFromCsvText -Text $csvUsb
+Assert-Eq $impUsb.WithIpCount 1 'USB and invalid host rows do not count as usable IPs'
+Assert-Eq $impUsb.UsbCount 2 'USB IP cells are counted separately'
+Assert-Eq $impUsb.NoIpCount 2 'blank and invalid host rows stay as no-IP (not USB)'
+Assert-True ($impUsb.Rows[0].RowId) 'imported rows get a RowId'
+$usbBySn = @($impUsb.Rows | Where-Object { $_.Serial -eq 'SN0001' })[0]
+$usbReading = ConvertTo-QmImportedReading $usbBySn
+Assert-Eq $usbReading.Status (Get-QmMpsUsbStatus) 'USB IP cell becomes status USB'
+Assert-Eq (Get-QmImportHighlightKind $usbReading) 'usb' 'USB row highlights as usb'
+Assert-Eq (Get-QmImportIpDisplayText $usbReading) 'USB' 'USB row displays USB in the IP column'
+Assert-Eq ((Get-QmImportHighlightBackColorArgb 'usb') -join ',') '255,205,210' 'USB highlight is soft red'
+Assert-Eq $usbReading.ErrorMessage 'USB not connected' 'bare USB cell uses short error text'
+$usbBySn2 = @($impUsb.Rows | Where-Object { $_.Serial -eq 'SN0002' })[0]
+$usbReading2 = ConvertTo-QmImportedReading $usbBySn2
+Assert-Eq $usbReading2.Status (Get-QmMpsUsbStatus) 'USB Not Connected phrase becomes status USB'
+Assert-True ($usbReading2.ErrorMessage -match 'USB Not Connected') 'USB Not Connected keeps the raw phrase in the error'
+$badHost = ConvertTo-QmImportedReading (@($impUsb.Rows | Where-Object { $_.Serial -eq 'SN0004' })[0])
+Assert-Eq $badHost.Status (Get-QmMpsNoIpStatus) 'non-USB invalid host stays No IP'
+Assert-Eq (Get-QmImportHighlightKind $badHost) 'noip' 'non-USB invalid host highlights as noip'
+Assert-Eq (Get-QmImportIpDisplayText $badHost) 'no IP' 'no-IP row displays no IP in the IP column'
+Assert-True (-not (Test-QmRespondedStatus (Get-QmMpsUsbStatus))) 'USB does not count as a scan response'
+Assert-Eq (Get-QmImportHighlightKind $reading) '' 'imported IP row has no special highlight'
+$usbSorted = (Sort-QmMpsRowsByAttention $impUsb.Rows).ToArray()
+Assert-Eq (Get-QmMpsRowClassification $usbSorted[0]) 'usb' 'attention sort starts with USB rows'
+Assert-Eq (Get-QmMpsRowClassification $usbSorted[1]) 'usb' 'second attention-sorted row is also USB'
+Assert-Eq (Get-QmMpsRowClassification $usbSorted[2]) 'noip' 'no-IP rows follow USB after attention sort'
+
+$csvConn = @(
+    'Customer Description,Model,SerialNumber,Ip Address,Connection Type,Connection Status',
+    'Sample Customer A,Model USB,SN0101,,USB,',
+    'Sample Customer A,Model USB,SN0102,,USB,Connected',
+    'Sample Customer A,Model Net,SN0103,192.0.2.55,Ethernet,Online'
+) -join "`n"
+$impConn = Import-QmMpsListFromCsvText -Text $csvConn
+Assert-Eq $impConn.UsbCount 2 'Connection Type column marks USB setup rows'
+Assert-Eq ((Get-QmMpsRowClassification (@($impConn.Rows | Where-Object { $_.Serial -eq 'SN0101' })[0]))) 'usb' 'USB type with no status is usb attention'
+Assert-Eq ((Get-QmMpsRowClassification (@($impConn.Rows | Where-Object { $_.Serial -eq 'SN0102' })[0]))) '' 'USB type with Connected is not highlighted'
+$connReading = ConvertTo-QmImportedReading (@($impConn.Rows | Where-Object { $_.Serial -eq 'SN0102' })[0])
+Assert-Eq $connReading.Status 'Imported' 'connected USB reading is not status USB'
+Assert-Eq (Get-QmImportHighlightKind $connReading) '' 'connected USB reading has no highlight'
+
+$usbStore = Join-Path $tmp 'mps-import-usb.json'
+Save-QmMpsImport -Import $impUsb -Path $usbStore -SelectedCustomer 'Sample Customer A'
+$usbRound = Read-QmMpsImport -Path $usbStore
+Assert-Eq $usbRound.UsbCount 2 'saved USB count round-trips'
+Assert-Eq $usbRound.NoIpCount 2 'saved no-IP count excludes USB after reload'
+Assert-True ($usbRound.Rows[0].RowId) 'reloaded rows keep or receive a RowId'
+Assert-Eq ((ConvertTo-QmImportedReading (@($usbRound.Rows | Where-Object { $_.Serial -eq 'SN0001' })[0])).Status) (Get-QmMpsUsbStatus) 'reloaded USB IpRaw still becomes status USB'
+
+# Old saved import without RowId / IsUsb / Connection* still loads and recomputes
+$oldStore = Join-Path $tmp 'mps-import-old.json'
+@'
+{"version":1,"sourceName":"old.csv","sheetName":"","selectedCustomer":"Sample Customer A","skippedBlank":0,"withIpCount":1,"noIpCount":1,"usbCount":1,"rows":[{"Customer":"Sample Customer A","CustomerCode":"","Brand":"","Model":"Old USB","Serial":"SNOLD1","AssetNumber":"","Ip":"","IpRaw":"USB","HasIp":false,"Contact":"","SystemName":"","Office":"","Department":"","LastUpdate":"","DaysStale":"","Total":"","Mono":"","Color":""},{"Customer":"Sample Customer A","CustomerCode":"","Brand":"","Model":"Old Net","Serial":"SNOLD2","AssetNumber":"","Ip":"192.0.2.77","IpRaw":"192.0.2.77","HasIp":true,"Contact":"","SystemName":"","Office":"","Department":"","LastUpdate":"","DaysStale":"","Total":"","Mono":"","Color":""},{"Customer":"Sample Customer A","CustomerCode":"","Brand":"","Model":"Old Blank","Serial":"SNOLD3","AssetNumber":"","Ip":"","IpRaw":"","HasIp":false,"Contact":"","SystemName":"","Office":"","Department":"","LastUpdate":"","DaysStale":"","Total":"","Mono":"","Color":""}]}
+'@ | Set-Content -LiteralPath $oldStore -Encoding UTF8
+$oldRound = Read-QmMpsImport -Path $oldStore
+Assert-Eq $oldRound.TotalRows 3 'old saved import still loads'
+Assert-True ($oldRound.Rows[0].RowId) 'old import rows get a RowId on read'
+Assert-Eq $oldRound.UsbCount 1 'old import recomputes USB count'
+Assert-Eq (Get-QmMpsRowClassification (@($oldRound.Rows | Where-Object { $_.Serial -eq 'SNOLD1' })[0])) 'usb' 'old USB IpRaw recomputes classification'
+Assert-Eq (Get-QmMpsRowClassification (@($oldRound.Rows | Where-Object { $_.Serial -eq 'SNOLD3' })[0])) 'noip' 'old blank IP recomputes as noip'
+
+$scanUsb = New-Object QuMeterSnmp.PrinterReading
+$scanUsb.Ip = '192.0.2.100'; $scanUsb.Status = 'OK'; $scanUsb.Serial = 'SN0003'; $scanUsb.Model = 'Model Net'; $scanUsb.Total = '9'
+$mergedUsb = Merge-QmImportedReadings -ScanReadings @($scanUsb) -ImportRows $impUsb.Rows
+$usbKept = @($mergedUsb | Where-Object { $_.Status -eq (Get-QmMpsUsbStatus) })
+Assert-Eq $usbKept.Count 2 'USB rows stay in the list after a scan merge'
+$noIpKept = @($mergedUsb | Where-Object { $_.Status -eq (Get-QmMpsNoIpStatus) })
+Assert-Eq $noIpKept.Count 2 'no-IP rows stay in the list after a scan merge'
+Assert-Eq (Get-QmMpsRowClassification $mergedUsb[0]) 'usb' 'merged list is sorted with USB attention first'
+$usbNoSerial = New-Object QuMeterSnmp.PrinterReading
+$usbNoSerial.Status = (Get-QmMpsUsbStatus); $usbNoSerial.Serial = ''; $usbNoSerial.Model = 'USB local'
+$noIpNoSerial = New-Object QuMeterSnmp.PrinterReading
+$noIpNoSerial.Status = (Get-QmMpsNoIpStatus); $noIpNoSerial.Serial = ''; $noIpNoSerial.Model = 'Missing IP'
+$okSerial = New-Object QuMeterSnmp.PrinterReading
+$okSerial.Ip = '192.0.2.200'; $okSerial.Status = 'OK'; $okSerial.Serial = 'SN0099'; $okSerial.Model = 'Online'
+$visImport = Get-QuMeterVisibleReadings -Readings @($usbNoSerial, $noIpNoSerial, $okSerial) -ExcludeTimedOut $false -ExcludeNoSerial $true
+Assert-Eq $visImport.Count 3 'exclude-no-serial still keeps No IP and USB import rows without a serial'
+
+# Edit helpers
+Assert-True ((Test-QmEditedIpValid '').Ok) 'blank edited IP is allowed'
+Assert-True ((Test-QmEditedIpValid 'USB').Ok) 'USB edited IP is allowed'
+Assert-True ((Test-QmEditedIpValid '192.0.2.40').Ok) 'valid edited IP is allowed'
+Assert-True (-not (Test-QmEditedIpValid 'not-an-ip').Ok) 'invalid edited IP is rejected'
+$editImp = Import-QmMpsListFromCsvText -Text (@(
+    'Customer Description,Model,SerialNumber,Ip Address',
+    'Sample Customer A,Model Y,SNEDIT1,',
+    'Sample Customer A,Model N,SNEDIT2,192.0.2.41',
+    'Sample Customer A,Model U,SNEDIT3,USB'
+) -join "`n")
+$yellowKey = Get-QmMpsRowKey (@($editImp.Rows | Where-Object { $_.Serial -eq 'SNEDIT1' })[0])
+$beforeYellow = Get-QmMpsAttentionCounts $editImp.Rows
+$editOk = Update-QmMpsImportRow -Import $editImp -RowKey $yellowKey -Fields @{ Ip = '192.0.2.42'; Customer = 'Sample Customer A'; Brand = ''; Model = 'Model Y'; Serial = 'SNEDIT1'; AssetNumber = ''; SystemName = ''; ConnectionType = ''; ConnectionStatus = '' }
+Assert-True $editOk.Ok 'valid IP edit succeeds'
+Assert-Eq $editOk.Row.HasIp $true 'edited yellow row now has an IP'
+Assert-Eq (Get-QmMpsRowClassification $editOk.Row) '' 'edited yellow row becomes normal'
+Assert-Eq (Get-QmMpsRowClassification (@($editOk.Import.Rows | Where-Object { $_.Serial -eq 'SNEDIT1' })[0])) '' 'edited yellow row is normal in the updated import'
+$afterIpSort = (Sort-QmMpsRowsByAttention $editOk.Import.Rows).ToArray()
+Assert-True ((Get-QmMpsRowClassification $afterIpSort[0]) -eq 'usb') 'after IP edit, USB rows still lead the sorted list'
+Assert-True ((($afterIpSort | Where-Object { (Get-QmMpsRowClassification $_) -eq '' }).Serial) -contains 'SNEDIT1') 'edited row leaves the yellow group'
+$editImp = $editOk.Import
+$clearKey = Get-QmMpsRowKey (@($editImp.Rows | Where-Object { $_.Serial -eq 'SNEDIT2' })[0])
+$editClear = Update-QmMpsImportRow -Import $editImp -RowKey $clearKey -Fields @{ Ip = ''; Customer = 'Sample Customer A'; Brand = ''; Model = 'Model N'; Serial = 'SNEDIT2'; AssetNumber = ''; SystemName = ''; ConnectionType = ''; ConnectionStatus = '' }
+Assert-True $editClear.Ok 'clearing IP succeeds'
+Assert-Eq (Get-QmMpsRowClassification $editClear.Row) 'noip' 'cleared IP becomes yellow'
+$clearSorted = (Sort-QmMpsRowsByAttention $editClear.Import.Rows).ToArray()
+$yellowSerials = @($clearSorted | Where-Object { (Get-QmMpsRowClassification $_) -eq 'noip' } | ForEach-Object { $_.Serial })
+Assert-True ($yellowSerials -contains 'SNEDIT2') 'cleared IP moves into the yellow group'
+Assert-True ((Get-QmMpsAttentionRank (@($clearSorted | Where-Object { $_.Serial -eq 'SNEDIT2' })[0])) -lt (Get-QmMpsAttentionRank (@($clearSorted | Where-Object { $_.Serial -eq 'SNEDIT1' })[0]))) 'cleared IP sorts above normal rows'
+$editImp = $editClear.Import
+$usbEditKey = Get-QmMpsRowKey (@($editImp.Rows | Where-Object { $_.Serial -eq 'SNEDIT2' })[0])
+$editUsb = Update-QmMpsImportRow -Import $editImp -RowKey $usbEditKey -Fields @{ Ip = 'USB'; Customer = 'Sample Customer A'; Brand = ''; Model = 'Model N'; Serial = 'SNEDIT2'; AssetNumber = ''; SystemName = ''; ConnectionType = ''; ConnectionStatus = '' }
+Assert-True $editUsb.Ok 'setting USB succeeds'
+Assert-Eq (Get-QmMpsRowClassification $editUsb.Row) 'usb' 'setting USB makes the row red'
+$usbEditSorted = (Sort-QmMpsRowsByAttention $editUsb.Import.Rows).ToArray()
+$redSerials = @($usbEditSorted | Where-Object { (Get-QmMpsRowClassification $_) -eq 'usb' } | ForEach-Object { $_.Serial })
+Assert-True ($redSerials -contains 'SNEDIT2') 'USB edit moves the row into the red group at the top'
+Assert-Eq (Get-QmMpsRowClassification $usbEditSorted[0]) 'usb' 'sorted list starts with a red USB row after the edit'
+$editImp = $editUsb.Import
+$badKey = Get-QmMpsRowKey (@($editImp.Rows | Where-Object { $_.Serial -eq 'SNEDIT1' })[0])
+$beforeBad = (@($editImp.Rows | Where-Object { $_.Serial -eq 'SNEDIT1' })[0]).Ip
+$editBad = Update-QmMpsImportRow -Import $editImp -RowKey $badKey -Fields @{ Ip = 'bad-ip'; Customer = 'Sample Customer A'; Brand = ''; Model = 'Model Y'; Serial = 'SNEDIT1'; AssetNumber = ''; SystemName = ''; ConnectionType = ''; ConnectionStatus = '' }
+Assert-True (-not $editBad.Ok) 'invalid IP edit is rejected'
+Assert-Eq (@($editBad.Import.Rows | Where-Object { $_.Serial -eq 'SNEDIT1' })[0]).Ip $beforeBad 'rejected edit leaves data unchanged'
+$afterCounts = Get-QmMpsAttentionCounts $editUsb.Import.Rows
+Assert-True ($afterCounts.UsbNotConnected -ge 2) 'counts update after USB edit'
+Assert-True ($afterCounts.UsbNotConnected -gt $beforeYellow.UsbNotConnected -or $afterCounts.NoIp -ne $beforeYellow.NoIp) 'attention counts change after edits'
+$editStore = Join-Path $tmp 'mps-import-edit.json'
+Save-QmMpsImport -Import $editUsb.Import -Path $editStore -SelectedCustomer 'Sample Customer A'
+$editRound = Read-QmMpsImport -Path $editStore
+Assert-Eq ((Get-QmMpsRowClassification (@($editRound.Rows | Where-Object { $_.Serial -eq 'SNEDIT2' })[0]))) 'usb' 'edited USB row persists through Save/Read'
+Assert-Eq ((@($editRound.Rows | Where-Object { $_.Serial -eq 'SNEDIT1' })[0]).Ip) '192.0.2.42' 'edited IP persists through Save/Read'
 
 $threw = $false
 try { Import-QmMpsListFromCsvText -Text "Customer,Model,SerialNumber`nCustomer D,Model 5,SERIAL-D1" | Out-Null } catch { $threw = $true; Assert-True ($_.Exception.Message -match 'no IP address column') 'missing IP column explains the error' }
@@ -584,8 +795,9 @@ $addThrew = $false
 try { Add-QmReadingsToList -List $readingList -Items $wrappedMerge } catch { $addThrew = $true }
 Assert-True (-not $addThrew) 'adding a wrapped merge result to List[PrinterReading] does not throw'
 Assert-True ($readingList.Count -ge 3) 'flattened merge still includes imported rows'
-Assert-Eq $readingList[0].Customer 'Customer A' 'merged customer field survives the list add'
-Assert-Eq $readingList[0].Total '50' 'scanned meters survive the list add'
+$keptScan = @($readingList | Where-Object { $_.Ip -eq '192.0.2.10' -and $_.Status -eq 'OK' })[0]
+Assert-Eq $keptScan.Customer 'Customer A' 'merged customer field survives the list add'
+Assert-Eq $keptScan.Total '50' 'scanned meters survive the list add'
 
 
 # --- 2.2.3 layout / copy helpers

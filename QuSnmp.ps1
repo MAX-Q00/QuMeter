@@ -325,6 +325,11 @@ function Test-QuMeterHasSerial {
     return $true
 }
 
+function Test-QuMeterImportListStatus {
+    param([string]$Status)
+    return @('Imported', 'No IP', 'USB') -contains $Status
+}
+
 function Get-QuMeterVisibleReadings {
     param($Readings, [bool]$ExcludeTimedOut, [bool]$ExcludeNoSerial)
     $list = @($Readings)
@@ -332,7 +337,10 @@ function Get-QuMeterVisibleReadings {
         $list = @($list | Where-Object { $_.Status -ne 'Timeout' })
     }
     if ($ExcludeNoSerial) {
-        $list = @($list | Where-Object { Test-QuMeterHasSerial $_ })
+        # Import-list rows (Imported / No IP / USB) stay visible so fleet highlights are not dropped.
+        $list = @($list | Where-Object {
+            (Test-QuMeterHasSerial $_) -or (Test-QuMeterImportListStatus ([string]$_.Status))
+        })
     }
     return ,$list
 }

@@ -244,6 +244,19 @@ Assert-True (@($noSn | Where-Object { $_.Ip -eq '10.0.0.12' }).Count -eq 1) 'exc
 Assert-True (@($noSn | Where-Object { $_.Ip -eq '10.0.0.10' }).Count -eq 0) 'exclude no-serial drops timed-out IP with no serial'
 Assert-True (@($noSn | Where-Object { $_.Ip -eq '10.0.0.11' }).Count -eq 0) 'exclude no-serial drops error IP with no serial'
 Assert-True (@($noSn | Where-Object { $_.Ip -eq '10.0.0.22' }).Count -eq 0) 'exclude no-serial drops N/A serial'
+Assert-True (Test-QuMeterImportListStatus 'Imported') 'Imported is an import-list status'
+Assert-True (Test-QuMeterImportListStatus 'No IP') 'No IP is an import-list status'
+Assert-True (Test-QuMeterImportListStatus 'USB') 'USB is an import-list status'
+Assert-True (-not (Test-QuMeterImportListStatus 'OK')) 'OK is not an import-list status'
+$impUsb = New-Object QuMeterSnmp.PrinterReading
+$impUsb.Status = 'USB'; $impUsb.Serial = ''; $impUsb.Model = 'Local USB'
+$impNoIp = New-Object QuMeterSnmp.PrinterReading
+$impNoIp.Status = 'No IP'; $impNoIp.Serial = ''; $impNoIp.Model = 'Missing IP'
+$impImported = New-Object QuMeterSnmp.PrinterReading
+$impImported.Ip = '192.0.2.50'; $impImported.Status = 'Imported'; $impImported.Serial = ''; $impImported.Model = 'Awaiting scan'
+$keepImport = Get-QuMeterVisibleReadings -Readings @($impUsb, $impNoIp, $impImported, $blankSn) -ExcludeTimedOut $false -ExcludeNoSerial $true
+Assert-Eq $keepImport.Count 3 'exclude no-serial still keeps Imported, No IP, and USB rows'
+Assert-True (@($keepImport | Where-Object { $_.Status -eq 'OK' }).Count -eq 0) 'exclude no-serial still drops OK rows with a blank serial'
 $both = Get-QuMeterVisibleReadings -Readings $mixSn -ExcludeTimedOut $true -ExcludeNoSerial $true
 Assert-Eq $both.Count 2 'both filters together still keep real serials'
 $ipAll = Get-QuMeterRespondedIpText -Readings $mixSn
