@@ -5,7 +5,7 @@
 $script:QmCoreRoot = $PSScriptRoot
 if (-not $script:QmCoreRoot) { $script:QmCoreRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
 # Single source of truth for the app version. Bump this before tagging a GitHub release.
-$script:QmVersion = '2.2.5'
+$script:QmVersion = '2.2.6'
 $script:QmPublisher = 'QuSpace Studios LLC'
 $script:QmProductName = 'QuMeter'
 $script:QmCopyrightYear = '2026'
@@ -555,6 +555,9 @@ function ConvertTo-QmMpsHeaderKey {
     $s = $s -replace '[_\-]+', ' '
     $s = $s -replace '[^a-z0-9 ]', ''
     $s = $s -replace '\s+', ' '
+    $s = $s.Trim()
+    $s = $s -replace '\s+ipv4$', ''
+    $s = $s -replace '\s+v4$', ''
     return $s.Trim()
 }
 
@@ -583,7 +586,12 @@ function Get-QmMpsFieldMap {
         )
         Ip = @(
             'ip address', 'ipaddress', 'ip', 'ip addr', 'ipv4', 'host ip',
-            'printer ip', 'ipaddressv4', 'tcp ip address', 'tcpip address'
+            'printer ip', 'ipaddressv4', 'tcp ip address', 'tcpip address',
+            'network address', 'networkaddress', 'device ip', 'deviceip',
+            'host address', 'hostaddress', 'i p address', 'i p',
+            'printer address', 'printeraddress', 'lan ip', 'lanip',
+            'device address', 'deviceaddress', 'printer ip address',
+            'ip address v4', 'network ip', 'networkip'
         )
         Contact = @('contact', 'contact name', 'contactname')
         SystemName = @(
@@ -631,7 +639,7 @@ function Test-QmMpsHeaderRow {
 }
 
 function Find-QmMpsHeaderRow {
-    param([object[]]$Rows, [int]$MaxScan = 40)
+    param([object[]]$Rows, [int]$MaxScan = 80)
     $limit = [math]::Min($Rows.Count, $MaxScan)
     $best = $null
     $bestScore = -1
@@ -665,11 +673,22 @@ function Test-QmIpv4Address {
 
 function ConvertTo-QmIpv4Address {
     param([string]$Value)
-    if (-not (Test-QmIpv4Address $Value)) { return '' }
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
+    $candidates = New-Object System.Collections.Generic.List[string]
     $t = $Value.Trim()
-    if ($t -match '^(.+):(\d+)$') { $t = $Matches[1] }
-    $parts = $t.Split('.') | ForEach-Object { [int]$_ }
-    return ($parts -join '.')
+    $candidates.Add($t)
+    if ($t -match '^(.+):(\d+)$') { $candidates.Add($Matches[1].Trim()) }
+    foreach ($m in [regex]::Matches($t, '(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)')) {
+        $candidates.Add($m.Groups[1].Value)
+    }
+    foreach ($c in $candidates) {
+        if (-not (Test-QmIpv4Address $c)) { continue }
+        $x = $c.Trim()
+        if ($x -match '^(.+):(\d+)$') { $x = $Matches[1].Trim() }
+        $parts = $x.Split('.') | ForEach-Object { [int]$_ }
+        return ($parts -join '.')
+    }
+    return ''
 }
 
 function ConvertFrom-QmExcelDayNumber {
@@ -1076,6 +1095,15 @@ function Import-QmMpsListFromCsvText {
     return (New-QmMpsImportResult -TableRows $csv.Rows -SourceName $SourceName)
 }
 
+function Get-QmMpsSheetHeaderScore {
+    param([object[]]$Rows)
+    $found = Find-QmMpsHeaderRow -Rows $Rows
+    if (-not $found) { return -1 }
+    $score = @($found.Columns.Keys).Count
+    if ($found.Columns.ContainsKey('Ip')) { $score += 10 }
+    return $score
+}
+
 function Import-QmMpsList {
     param([Parameter(Mandatory)][string]$Path, [string]$SheetName = '')
     if (-not (Test-Path -LiteralPath $Path)) { throw "File not found: $Path" }
@@ -1083,12 +1111,50 @@ function Import-QmMpsList {
     if ($ext -and $ext.Equals('.xls', [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Excel 97-2003 .xls files are not supported. Save the list as .xlsx or .csv and import that.'
     }
-    $sourceName = [System.IO.Path]::GetFileName($Path)
-    if ($ext -and $ext.Equals('.xlsx', [StringComparison]::OrdinalIgnoreCase)) {
-        $sheetData = Read-QuXlsxSheetRows -Path $Path -SheetName $SheetName
-        return (New-QmMpsImportResult -TableRows $sheetData.Rows -SourceName $sourceName -SheetName ([string]$sheetData.SheetName))
+    if (Test-QuOleCompoundFile -Path $Path) {
+        throw 'Excel 97-2003 .xls files are not supported. Save the list as .xlsx or .csv and import that.'
     }
-    $text = [System.IO.File]::ReadAllText($Path)
+    $sourceName = [System.IO.Path]::GetFileName($Path)
+    $isWorkbook = $ext -and (
+        $ext.Equals('.xlsx', [StringComparison]::OrdinalIgnoreCase) -or
+        $ext.Equals('.xlsm', [StringComparison]::OrdinalIgnoreCase)
+    )
+    if ($isWorkbook) {
+        try {
+            $sheets = @(Read-QuXlsxWorkbookSheets -Path $Path)
+        } catch {
+            throw $_.Exception.Message
+        }
+        if ($SheetName) {
+            $chosen = @($sheets | Where-Object { [string]::Equals([string]$_.Name, $SheetName, [StringComparison]::OrdinalIgnoreCase) })[0]
+            if (-not $chosen) {
+                $names = @($sheets | ForEach-Object { $_.Name }) -join ', '
+                throw "Sheet not found: $SheetName. Available sheets: $names"
+            }
+            return (New-QmMpsImportResult -TableRows $chosen.Rows -SourceName $sourceName -SheetName ([string]$chosen.Name))
+        }
+        $best = $null
+        $bestScore = -1
+        $tried = New-Object System.Collections.Generic.List[string]
+        foreach ($sh in $sheets) {
+            $tried.Add([string]$sh.Name)
+            $score = Get-QmMpsSheetHeaderScore -Rows @($sh.Rows)
+            if ($score -gt $bestScore) {
+                $bestScore = $score
+                $best = $sh
+            }
+        }
+        if (-not $best -or $bestScore -lt 0) {
+            $names = ($tried.ToArray() -join ', ')
+            throw "No MPS device list sheet was found. Sheets tried: $names. A sheet needs an IP column (or customer plus model/serial)."
+        }
+        return (New-QmMpsImportResult -TableRows $best.Rows -SourceName $sourceName -SheetName ([string]$best.Name))
+    }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+    } catch [System.IO.IOException] {
+        throw 'Could not read the file (it may be locked by another program). Close it if it is open, then try again.'
+    }
     return (Import-QmMpsListFromCsvText -Text $text -SourceName $sourceName)
 }
 

@@ -652,15 +652,130 @@ function ConvertFrom-QuXlsxCellValue {
     return $v
 }
 
-function Read-QuXlsxSheetRows {
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [string]$SheetName = ''
-    )
-    if (-not (Test-Path -LiteralPath $Path)) { throw "File not found: $Path" }
+function Test-QuOleCompoundFile {
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $buf = New-Object byte[] 8
+            $n = $fs.Read($buf, 0, 8)
+            if ($n -lt 8) { return $false }
+            return ($buf[0] -eq 0xD0 -and $buf[1] -eq 0xCF -and $buf[2] -eq 0x11 -and $buf[3] -eq 0xE0 -and
+                    $buf[4] -eq 0xA1 -and $buf[5] -eq 0xB1 -and $buf[6] -eq 0x1A -and $buf[7] -eq 0xE1)
+        } finally { $fs.Dispose() }
+    } catch {
+        return $false
+    }
+}
+
+function Get-QuXlsxSheetRelationshipId {
+    param($SheetElement)
+    if ($null -eq $SheetElement) { return '' }
+    $relNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    $rid = [string]$SheetElement.GetAttribute('id', $relNs)
+    if (-not $rid) { $rid = [string]$SheetElement.GetAttribute('r:id') }
+    if (-not $rid) { $rid = [string]$SheetElement.GetAttribute('id') }
+    return $rid
+}
+
+function Expand-QuXlsxMergedCells {
+    param($SheetDoc, $RowMap)
+    if ($null -eq $SheetDoc -or $null -eq $RowMap) { return }
+    foreach ($mc in (Get-QuXmlLocalNodes $SheetDoc.DocumentElement 'mergeCell')) {
+        $ref = [string]$mc.GetAttribute('ref')
+        if ($ref -notmatch '^([A-Za-z]+\d+):([A-Za-z]+\d+)$') { continue }
+        $a = ConvertFrom-QuXlsxCellRef $Matches[1]
+        $b = ConvertFrom-QuXlsxCellRef $Matches[2]
+        if ($null -eq $a -or $null -eq $b) { continue }
+        $r1 = [math]::Min([int]$a.Row, [int]$b.Row)
+        $r2 = [math]::Max([int]$a.Row, [int]$b.Row)
+        $c1 = [math]::Min([int]$a.Col, [int]$b.Col)
+        $c2 = [math]::Max([int]$a.Col, [int]$b.Col)
+        $val = ''
+        if ($RowMap.ContainsKey([int]$a.Row) -and $RowMap[[int]$a.Row].ContainsKey([int]$a.Col)) {
+            $val = [string]$RowMap[[int]$a.Row][[int]$a.Col]
+        }
+        if ([string]::IsNullOrEmpty($val)) { continue }
+        for ($r = $r1; $r -le $r2; $r++) {
+            if (-not $RowMap.ContainsKey($r)) { $RowMap[$r] = @{} }
+            for ($c = $c1; $c -le $c2; $c++) {
+                if (-not $RowMap[$r].ContainsKey($c) -or [string]::IsNullOrEmpty([string]$RowMap[$r][$c])) {
+                    $RowMap[$r][$c] = $val
+                }
+            }
+        }
+    }
+}
+
+function ConvertFrom-QuXlsxSheetDoc {
+    param($SheetDoc, $Shared)
+    $rowMap = @{}
+    $maxCol = -1
+    $maxRow = 0
+    foreach ($c in (Get-QuXmlLocalNodes $SheetDoc.DocumentElement 'c')) {
+        if (-not $c.HasAttribute('r')) { continue }
+        $pos = ConvertFrom-QuXlsxCellRef ([string]$c.GetAttribute('r'))
+        if ($null -eq $pos) { continue }
+        $val = ConvertFrom-QuXlsxCellValue $c $Shared
+        $ri = [int]$pos.Row
+        $ci = [int]$pos.Col
+        if (-not $rowMap.ContainsKey($ri)) { $rowMap[$ri] = @{} }
+        $rowMap[$ri][$ci] = $val
+        if ($ci -gt $maxCol) { $maxCol = $ci }
+        if ($ri -gt $maxRow) { $maxRow = $ri }
+    }
+    Expand-QuXlsxMergedCells -SheetDoc $SheetDoc -RowMap $rowMap
+    foreach ($ri in @($rowMap.Keys)) {
+        if ([int]$ri -gt $maxRow) { $maxRow = [int]$ri }
+        foreach ($ci in @($rowMap[$ri].Keys)) {
+            if ([int]$ci -gt $maxCol) { $maxCol = [int]$ci }
+        }
+    }
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ($maxCol -ge 0 -and $maxRow -gt 0) {
+        for ($r = 1; $r -le $maxRow; $r++) {
+            $line = New-Object string[] ($maxCol + 1)
+            if ($rowMap.ContainsKey($r)) {
+                foreach ($k in $rowMap[$r].Keys) { $line[[int]$k] = [string]$rowMap[$r][$k] }
+            }
+            $rows.Add($line)
+        }
+    }
+    return ,$rows.ToArray()
+}
+
+function Open-QuXlsxZipArchive {
+    param([Parameter(Mandatory)][string]$Path)
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+    if (Test-QuOleCompoundFile -Path $Path) {
+        throw 'Excel 97-2003 .xls files are not supported. Save the list as .xlsx or .csv and import that.'
+    }
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    } catch [System.IO.IOException] {
+        throw 'Could not open the workbook (it may be locked by another program). Close it in Excel if it is open, then try again.'
+    } catch [System.UnauthorizedAccessException] {
+        throw 'Could not open the workbook (access denied). Close it in Excel if it is open, then try again.'
+    }
+    try {
+        $zip = New-Object System.IO.Compression.ZipArchive($stream, [System.IO.Compression.ZipArchiveMode]::Read, $false)
+    } catch {
+        try { $stream.Dispose() } catch {}
+        throw 'Not a valid Excel Open XML workbook (.xlsx/.xlsm). Save the list as .xlsx or .csv and import that.'
+    }
+    if ((Get-QuZipEntry $zip 'EncryptedPackage') -or (Get-QuZipEntry $zip 'EncryptionInfo')) {
+        try { $zip.Dispose() } catch {}
+        throw 'Password-protected Excel workbooks are not supported. Remove the password, save as .xlsx or .csv, and import that.'
+    }
+    return $zip
+}
+
+function Read-QuXlsxWorkbookSheets {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { throw "File not found: $Path" }
+    $zip = Open-QuXlsxZipArchive -Path $Path
     try {
         $shared = @()
         $ssEntry = Get-QuZipEntry $zip 'xl/sharedStrings.xml'
@@ -672,7 +787,7 @@ function Read-QuXlsxSheetRows {
         }
 
         $wbEntry = Get-QuZipEntry $zip 'xl/workbook.xml'
-        if (-not $wbEntry) { throw 'Not a valid .xlsx workbook (missing xl/workbook.xml).' }
+        if (-not $wbEntry) { throw 'Not a valid Excel Open XML workbook (missing xl/workbook.xml).' }
         $wb = New-Object System.Xml.XmlDocument
         $wb.XmlResolver = $null
         $wb.LoadXml((Read-QuZipEntryText $wbEntry))
@@ -695,66 +810,58 @@ function Read-QuXlsxSheetRows {
             }
         }
 
-        $sheets = New-Object System.Collections.Generic.List[object]
+        $meta = New-Object System.Collections.Generic.List[object]
         foreach ($sh in (Get-QuXmlLocalNodes $wb.DocumentElement 'sheet')) {
             $name = [string]$sh.GetAttribute('name')
-            $rid = [string]$sh.GetAttribute('r:id')
-            if (-not $rid) { $rid = [string]$sh.GetAttribute('id') }
+            $rid = Get-QuXlsxSheetRelationshipId $sh
             $target = $null
             if ($rid -and $rels.ContainsKey($rid)) { $target = $rels[$rid] }
-            $sheets.Add([pscustomobject]@{ Name = $name; Target = $target })
+            $meta.Add([pscustomobject]@{ Name = $name; Target = $target })
         }
-        if ($sheets.Count -eq 0) { throw 'The workbook has no sheets.' }
+        if ($meta.Count -eq 0) { throw 'The workbook has no sheets.' }
 
-        $chosen = $null
-        if ($SheetName) {
-            $chosen = @($sheets | Where-Object { [string]::Equals([string]$_.Name, $SheetName, [StringComparison]::OrdinalIgnoreCase) })[0]
-            if (-not $chosen) { throw "Sheet not found: $SheetName" }
-        } else {
-            $chosen = $sheets[0]
-        }
-        $target = [string]$chosen.Target
-        if ([string]::IsNullOrWhiteSpace($target)) { $target = 'xl/worksheets/sheet1.xml' }
-        $sheetEntry = Get-QuZipEntry $zip $target
-        if (-not $sheetEntry) { throw "Worksheet part not found: $target" }
-
-        $sheetDoc = New-Object System.Xml.XmlDocument
-        $sheetDoc.XmlResolver = $null
-        $sheetDoc.LoadXml((Read-QuZipEntryText $sheetEntry))
-
-        $rowMap = @{}
-        $maxCol = -1
-        $maxRow = 0
-        foreach ($c in (Get-QuXmlLocalNodes $sheetDoc.DocumentElement 'c')) {
-            # Only treat cells that are direct-enough sheet cells (have an r attribute).
-            if (-not $c.HasAttribute('r')) { continue }
-            $pos = ConvertFrom-QuXlsxCellRef ([string]$c.GetAttribute('r'))
-            if ($null -eq $pos) { continue }
-            # Skip cells nested under something other than a row? row/c is standard; r is unique.
-            $val = ConvertFrom-QuXlsxCellValue $c $shared
-            $ri = [int]$pos.Row
-            $ci = [int]$pos.Col
-            if (-not $rowMap.ContainsKey($ri)) { $rowMap[$ri] = @{} }
-            $rowMap[$ri][$ci] = $val
-            if ($ci -gt $maxCol) { $maxCol = $ci }
-            if ($ri -gt $maxRow) { $maxRow = $ri }
-        }
-
-        $rows = New-Object System.Collections.Generic.List[object]
-        if ($maxCol -ge 0 -and $maxRow -gt 0) {
-            for ($r = 1; $r -le $maxRow; $r++) {
-                $line = New-Object string[] ($maxCol + 1)
-                if ($rowMap.ContainsKey($r)) {
-                    foreach ($k in $rowMap[$r].Keys) { $line[[int]$k] = [string]$rowMap[$r][$k] }
-                }
-                $rows.Add($line)
+        $result = New-Object System.Collections.Generic.List[object]
+        foreach ($chosen in $meta) {
+            $target = [string]$chosen.Target
+            if ([string]::IsNullOrWhiteSpace($target)) {
+                throw "Worksheet relationship is missing for sheet '$($chosen.Name)'."
             }
+            $sheetEntry = Get-QuZipEntry $zip $target
+            if (-not $sheetEntry) { throw "Worksheet part not found: $target" }
+            $sheetDoc = New-Object System.Xml.XmlDocument
+            $sheetDoc.XmlResolver = $null
+            $sheetDoc.LoadXml((Read-QuZipEntryText $sheetEntry))
+            $rows = ConvertFrom-QuXlsxSheetDoc -SheetDoc $sheetDoc -Shared $shared
+            $result.Add([pscustomobject]@{
+                Name = [string]$chosen.Name
+                Rows = @($rows)
+            })
         }
-        return [pscustomobject]@{
-            SheetName = [string]$chosen.Name
-            Rows      = $rows.ToArray()
-        }
+        # Enumerate sheets into the pipeline so @() at the call site keeps 1..N sheets.
+        $result.ToArray()
     } finally { $zip.Dispose() }
+}
+
+function Read-QuXlsxSheetRows {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string]$SheetName = ''
+    )
+    $all = Read-QuXlsxWorkbookSheets -Path $Path
+    $chosen = $null
+    if ($SheetName) {
+        $chosen = @($all | Where-Object { [string]::Equals([string]$_.Name, $SheetName, [StringComparison]::OrdinalIgnoreCase) })[0]
+        if (-not $chosen) {
+            $names = @($all | ForEach-Object { $_.Name }) -join ', '
+            throw "Sheet not found: $SheetName. Available sheets: $names"
+        }
+    } else {
+        $chosen = $all[0]
+    }
+    return [pscustomobject]@{
+        SheetName = [string]$chosen.Name
+        Rows      = @($chosen.Rows)
+    }
 }
 
 function ConvertFrom-QmCsvText {
