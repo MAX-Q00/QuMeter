@@ -672,7 +672,6 @@ function Test-QmIpv4Address {
 }
 
 function Test-QmMpsUsbNotConnected {
-    # Fleet lists often put USB / USB Not Connected in the IP column for local USB printers.
     param([string]$IpRaw)
     if ([string]::IsNullOrWhiteSpace($IpRaw)) { return $false }
     return [bool]($IpRaw.Trim() -match '(?i)\bUSB\b')
@@ -680,6 +679,13 @@ function Test-QmMpsUsbNotConnected {
 
 function Get-QmMpsNoIpStatus { return 'No IP' }
 function Get-QmMpsUsbStatus { return 'USB' }
+
+function Test-QmMpsImportRowUsb {
+    param($Row)
+    if ($null -eq $Row) { return $false }
+    if ($Row.HasIp) { return $false }
+    return (Test-QmMpsUsbNotConnected ([string]$Row.IpRaw))
+}
 
 function ConvertTo-QmIpv4Address {
     param([string]$Value)
@@ -783,7 +789,8 @@ function ConvertTo-QmMpsImportRows {
         $rows.Add($row)
     }
     $withIp = @($rows | Where-Object { $_.HasIp }).Count
-    $noIp = $rows.Count - $withIp
+    $usb = @($rows | Where-Object { Test-QmMpsImportRowUsb $_ }).Count
+    $noIp = $rows.Count - $withIp - $usb
     return [pscustomobject]@{
         Rows          = $rows.ToArray()
         HeaderIndex   = [int]$found.Index
@@ -791,6 +798,7 @@ function ConvertTo-QmMpsImportRows {
         SkippedBlank  = $skippedBlank
         WithIpCount   = $withIp
         NoIpCount     = $noIp
+        UsbCount      = $usb
     }
 }
 
@@ -995,7 +1003,7 @@ function ConvertTo-QmImportedReading {
     $r.Mono = [string]$Row.Mono
     $r.Color = [string]$Row.Color
     $ipRaw = [string]$Row.IpRaw
-    $isUsb = -not $Row.HasIp -and (Test-QmMpsUsbNotConnected $ipRaw)
+    $isUsb = Test-QmMpsImportRowUsb $Row
     if ($Row.HasIp) {
         $r.Status = 'Imported'
     } elseif ($isUsb) {
@@ -1005,7 +1013,7 @@ function ConvertTo-QmImportedReading {
     }
     $r.SysDescr = [string]$Row.SystemName
     if ($isUsb) {
-        if ($ipRaw -and $ipRaw.Trim() -ne 'USB') {
+        if ($ipRaw -and $ipRaw.Trim() -ine 'USB') {
             $r.ErrorMessage = "USB not connected ($ipRaw)"
         } else {
             $r.ErrorMessage = 'USB not connected'
@@ -1031,7 +1039,6 @@ function ConvertTo-QmImportedReading {
 }
 
 function Get-QmImportHighlightKind {
-    # Returns 'usb', 'noip', or '' for results-grid row coloring after an MPS import.
     param($Reading)
     if ($null -eq $Reading) { return '' }
     $status = [string]$Reading.Status
@@ -1043,10 +1050,19 @@ function Get-QmImportHighlightKind {
 function Get-QmImportHighlightBackColorArgb {
     param([string]$Kind)
     switch ($Kind) {
-        'usb'  { return ,@(255, 205, 210) }  # soft red
-        'noip' { return ,@(255, 249, 196) }  # soft yellow
+        'usb'  { return ,@(255, 205, 210) }
+        'noip' { return ,@(255, 249, 196) }
         default { return ,@() }
     }
+}
+
+function Get-QmImportIpDisplayText {
+    param($Reading)
+    if ($null -eq $Reading) { return '' }
+    $kind = Get-QmImportHighlightKind $Reading
+    if ($kind -eq 'usb') { return 'USB' }
+    if ([string]::IsNullOrWhiteSpace([string]$Reading.Ip)) { return 'no IP' }
+    return [string]$Reading.Ip
 }
 
 function Copy-QmMpsFieldsToReading {
@@ -1125,6 +1141,7 @@ function New-QmMpsImportResult {
         SkippedBlank = [int]$parsed.SkippedBlank
         WithIpCount  = [int]$parsed.WithIpCount
         NoIpCount    = [int]$parsed.NoIpCount
+        UsbCount     = [int]$parsed.UsbCount
         TotalRows    = @($parsed.Rows).Count
     }
 }
@@ -1218,6 +1235,7 @@ function Save-QmMpsImport {
         skippedBlank     = [int]$Import.SkippedBlank
         withIpCount      = [int]$Import.WithIpCount
         noIpCount        = [int]$Import.NoIpCount
+        usbCount         = [int]$Import.UsbCount
         rows             = $( $tmpRows = ConvertTo-QmObjectList $Import.Rows; $tmpRows.ToArray() )
     }
     $dir = Split-Path -Parent $Path
@@ -1267,7 +1285,8 @@ function Read-QmMpsImport {
         Customers        = @(Get-QmMpsCustomerNames $rows)
         SkippedBlank     = [int]$obj.skippedBlank
         WithIpCount      = @($rows | Where-Object { $_.HasIp }).Count
-        NoIpCount        = @($rows | Where-Object { -not $_.HasIp }).Count
+        UsbCount         = @($rows | Where-Object { Test-QmMpsImportRowUsb $_ }).Count
+        NoIpCount        = @($rows | Where-Object { -not $_.HasIp -and -not (Test-QmMpsImportRowUsb $_) }).Count
         TotalRows        = $rows.Count
     }
 }

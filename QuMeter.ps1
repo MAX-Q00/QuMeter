@@ -556,7 +556,7 @@ Scan
 Paste IPs, ranges (10.0.1.1-10.0.1.50 or 10.0.1.1-50) or CIDR (10.0.1.0/24), set the community (usually public), and click Scan. If the IP box is empty and an MPS list is imported, Scan queries the imported IPs for the selected customer (or every imported IP when All customers is selected) and merges the meters with the imported customer details. Click Stop scan to cancel a running scan: results already collected are kept, and addresses not yet probed are marked Cancelled. Exports warn you if the scan was stopped, because those results are incomplete.
 
 Import list (MPS)
-Click Import list (MPS)... under Scan to load an MPS fleet report (.xlsx or .csv). QuMeter reads the IP, customer, brand, model, serial, asset, and other columns, fills the results list, and stores that list until you import again. Older .xls files need to be saved as .xlsx first. Rows with no usable IP stay in the list (yellow, status No IP) and are not scanned. Rows whose IP cell indicates USB stay in the list (red, status USB) and are not scanned. Blank rows are skipped. The imported list is saved in mps-import.json and comes back after you restart the app.
+Click Import list (MPS)... under Scan to load an MPS fleet report (.xlsx, .xlsm, or .csv). QuMeter reads the IP, customer, brand, model, serial, asset, and other columns, fills the results list, and stores that list until you import again. Older .xls files need to be saved as .xlsx first. Rows with no usable IP stay in the list (yellow, status No IP) and are not scanned. Rows whose IP cell indicates USB (for example USB or USB Not Connected) stay in the list (red, status USB) and are not scanned. Those rows stay visible even when the serial-number filter is on. Blank rows are skipped. The imported list is saved in mps-import.json and comes back after you restart the app.
 
 Customer drop-down
 IP Search/No Customer is always the first item. It is the default (and the only item) when no list is imported. After an import, All customers and each customer in the file appear under it. Picking a customer shows only that customer's rows in the list. Clicking or tabbing into the Printer IPs box, or typing an IP or range, switches the drop-down to IP Search/No Customer. In that mode Scan uses the addresses in the box as a normal scan, with no customer filter.
@@ -923,16 +923,16 @@ function Show-ManualResults {
     $visible = Get-CurrentReadings
     foreach ($r in $visible) {
         $kind = Get-QmImportHighlightKind $r
-        if ($kind -eq 'usb') { $ipText = 'USB' }
-        elseif ([string]::IsNullOrWhiteSpace($r.Ip)) { $ipText = 'no IP' }
-        else { $ipText = $r.Ip }
+        $ipText = Get-QmImportIpDisplayText $r
         $i = $grid.Rows.Add($ipText, $r.Status, $r.Serial, $r.Model, $r.Total, $r.Mono, $r.Color, $r.Customer, $r.Brand, $r.AssetNumber, $r.SystemName, $r.SysDescr, $r.ErrorMessage)
         if ($r.Status -eq 'Cancelled') { $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.Color]::FromArgb(150, 90, 0) }
         elseif ($kind -eq 'usb' -or $kind -eq 'noip') {
             $rgb = Get-QmImportHighlightBackColorArgb $kind
-            $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.SystemColors]::ControlText
-            $grid.Rows[$i].DefaultCellStyle.BackColor = [Drawing.Color]::FromArgb([int]$rgb[0], [int]$rgb[1], [int]$rgb[2])
-            $grid.Rows[$i].Cells['IP'].Style.Font = New-Object Drawing.Font($grid.Font, [Drawing.FontStyle]::Italic)
+            if ($rgb -and $rgb.Count -ge 3) {
+                $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.SystemColors]::ControlText
+                $grid.Rows[$i].DefaultCellStyle.BackColor = [Drawing.Color]::FromArgb([int]$rgb[0], [int]$rgb[1], [int]$rgb[2])
+                $grid.Rows[$i].Cells['IP'].Style.Font = New-Object Drawing.Font($grid.Font, [Drawing.FontStyle]::Italic)
+            }
         }
         elseif ($r.Status -eq 'Imported') { $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.SystemColors]::ControlText }
         elseif ($r.Status -ne 'OK') { $grid.Rows[$i].DefaultCellStyle.ForeColor = [Drawing.Color]::Firebrick }
@@ -951,9 +951,12 @@ function Show-ManualResults {
         $src = ''
         if ($script:mpsImport -and $script:mpsImport.SourceName) { $src = " from $($script:mpsImport.SourceName)" }
         Set-ProgressBarState $scanBar 'normal'
-        $extra = ''
-        if ($usbCount -gt 0) { $extra = ", $usbCount USB (not connected)" }
-        Set-AppStatus "Imported list$src ($who): $shown row(s), $ipCount with an IP, $noIpCount with no IP$extra. Click Scan to read meters for the IPs shown."
+        $bits = New-Object System.Collections.Generic.List[string]
+        [void]$bits.Add("$shown row(s)")
+        [void]$bits.Add("$ipCount with an IP")
+        [void]$bits.Add("$noIpCount with no IP")
+        if ($usbCount -gt 0) { [void]$bits.Add("$usbCount USB (not connected)") }
+        Set-AppStatus "Imported list$src ($who): $($bits -join ', '). Click Scan to read meters for the IPs shown."
         if ($scanCount) { $scanCount.Text = '' }
         Update-ExportButtons
         return
