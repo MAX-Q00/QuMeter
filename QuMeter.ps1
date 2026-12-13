@@ -8,6 +8,13 @@ $app = $PSScriptRoot
 . (Join-Path $app 'QuMeterCore.ps1')
 $script:QmCoreRoot = $app
 $data = Initialize-QmDataDir -AppDir $app
+try {
+    $safeCwd = Get-QmSafeDialogDirectory -DataDir $data
+    if ($safeCwd -and (Test-Path -LiteralPath $safeCwd)) {
+        Set-Location -LiteralPath $safeCwd
+        [Environment]::CurrentDirectory = $safeCwd
+    }
+} catch { }
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $wm = @'
 using System;
@@ -192,8 +199,18 @@ function New-Tips($p, $text, $x, $y, $w, $h, $anchor) {
 function Msg($text, $icon = 'Information', $title = 'QuMeter') { [void][Windows.Forms.MessageBox]::Show($text, $title, 'OK', $icon) }
 function Ask($text) { return ([Windows.Forms.MessageBox]::Show($text, 'QuMeter', 'YesNo', 'Question') -eq 'Yes') }
 function Browse-Folder($box) {
-    $d = New-Object Windows.Forms.FolderBrowserDialog -Property @{ Description = 'Choose a folder (you can also type a network path like \\server\share\meters)' }
-    if ($d.ShowDialog() -eq 'OK') { $box.Text = $d.SelectedPath }
+    $start = Get-QmSafeDialogDirectory -Preferred $box.Text -DataDir $data
+    $d = New-Object Windows.Forms.FolderBrowserDialog -Property @{
+        Description = 'Choose a folder (you can also type a network path like \\server\share\meters)'
+        SelectedPath = $start
+    }
+    if ($d.ShowDialog($f) -eq 'OK') { $box.Text = $d.SelectedPath }
+}
+function Apply-QmFileDialogDefaults($dialog, [string]$Preferred) {
+    $dialog.InitialDirectory = (Get-QmSafeDialogDirectory -Preferred $Preferred -DataDir $data)
+    if (Test-QmIsPackaged) {
+        try { $dialog.AutoUpgradeEnabled = $false } catch { }
+    }
 }
 function Test-IsAdmin { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 
@@ -799,7 +816,8 @@ function Restore-MpsImport {
 
 $load.Add_Click({
     $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'Text files (*.txt;*.csv)|*.txt;*.csv|All files (*.*)|*.*'; Title = 'Load printer list' }
-    if ($d.ShowDialog() -eq 'OK') { $targets.Text = [System.IO.File]::ReadAllText($d.FileName) }
+    Apply-QmFileDialogDefaults $d $null
+    if ($d.ShowDialog($f) -eq 'OK') { $targets.Text = [System.IO.File]::ReadAllText($d.FileName) }
 })
 $importMps.Add_Click({
     if ($script:scanJob) { return }
@@ -807,11 +825,10 @@ $importMps.Add_Click({
         Title = 'Import list (MPS)'
         Filter = 'MPS list (*.xlsx;*.xlsm;*.csv)|*.xlsx;*.xlsm;*.csv|Excel workbook (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|CSV (*.csv)|*.csv|All files (*.*)|*.*'
     }
-    if ($script:lastMpsImportFolder -and (Test-Path -LiteralPath $script:lastMpsImportFolder)) {
-        $d.InitialDirectory = $script:lastMpsImportFolder
-    }
-    if ($d.ShowDialog() -ne 'OK') { return }
-    $script:lastMpsImportFolder = Split-Path -Parent $d.FileName
+    Apply-QmFileDialogDefaults $d $script:lastMpsImportFolder
+    if ($d.ShowDialog($f) -ne 'OK') { return }
+    $mpsDir = Split-Path -Parent $d.FileName
+    if ($mpsDir -and (Test-QmIsSafeDialogDirectory -Path $mpsDir)) { $script:lastMpsImportFolder = $mpsDir }
     try {
         $imp = Import-QmMpsList -Path $d.FileName -MappingPath $mpsImportMappingPath
     } catch {
@@ -916,23 +933,30 @@ function Get-CurrentReadings {
     return ,$visible
 }
 function Get-LastExportDir {
-    if ($script:lastExportFolder -and (Test-Path -LiteralPath $script:lastExportFolder)) { return $script:lastExportFolder }
-    try {
-        $folder = 'output'
-        if ($script:cfg -and $script:cfg.outputFolder) { $folder = $script:cfg.outputFolder }
-        $p = Resolve-QmPath $folder $data
-        if (Test-Path -LiteralPath $p) { return $p }
-    } catch { }
-    return $data
+    $preferred = $null
+    if ($script:lastExportFolder -and (Test-Path -LiteralPath $script:lastExportFolder)) {
+        $preferred = $script:lastExportFolder
+    } else {
+        try {
+            $folder = 'output'
+            if ($script:cfg -and $script:cfg.outputFolder) { $folder = $script:cfg.outputFolder }
+            $p = Resolve-QmPath $folder $data
+            if (Test-Path -LiteralPath $p) { $preferred = $p } else { $preferred = $data }
+        } catch {
+            $preferred = $data
+        }
+    }
+    return (Get-QmSafeDialogDirectory -Preferred $preferred -DataDir $data)
 }
 function Remember-ExportPath([string]$path) {
     if (-not $path) { return }
     $dir = Split-Path -Parent $path
-    if ($dir) { $script:lastExportFolder = $dir; Persist }
+    if ($dir -and (Test-QmIsSafeDialogDirectory -Path $dir)) { $script:lastExportFolder = $dir; Persist }
 }
 function Prompt-Save([string]$title, [string]$filter, [string]$defaultName) {
-    $d = New-Object Windows.Forms.SaveFileDialog -Property @{ Title = $title; Filter = $filter; FileName = $defaultName; InitialDirectory = (Get-LastExportDir) }
-    if ($d.ShowDialog() -eq 'OK') { Remember-ExportPath $d.FileName; return $d.FileName }
+    $d = New-Object Windows.Forms.SaveFileDialog -Property @{ Title = $title; Filter = $filter; FileName = $defaultName }
+    Apply-QmFileDialogDefaults $d (Get-LastExportDir)
+    if ($d.ShowDialog($f) -eq 'OK') { Remember-ExportPath $d.FileName; return $d.FileName }
     return $null
 }
 function Get-ScanCounts {
@@ -1394,9 +1418,9 @@ $exportMps.Add_Click({
         Title = 'Export MPS meter import'
         Filter = 'MPS CSV (*.csv)|*.csv|FMAudit-style CSV (*.csv)|*.csv'
         FileName = ("QuMeter_mps_{0}.csv" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-        InitialDirectory = (Get-LastExportDir)
     }
-    if ($d.ShowDialog() -ne 'OK') { return }
+    Apply-QmFileDialogDefaults $d (Get-LastExportDir)
+    if ($d.ShowDialog($f) -ne 'OK') { return }
     Remember-ExportPath $d.FileName
     if ($d.FilterIndex -eq 2) {
         Export-QuMeterMpsFmAuditCsv -Readings $list -Path $d.FileName
@@ -1415,8 +1439,8 @@ $exportAll.Add_Click({
     }
     if (-not (Confirm-ExportPartialScan)) { return }
     $d = New-Object Windows.Forms.FolderBrowserDialog -Property @{ Description = 'Choose a folder for the Excel, e-automate, and MPS export files'; SelectedPath = (Get-LastExportDir) }
-    if ($d.ShowDialog() -ne 'OK') { return }
-    $script:lastExportFolder = $d.SelectedPath; Persist
+    if ($d.ShowDialog($f) -ne 'OK') { return }
+    if (Test-QmIsSafeDialogDirectory -Path $d.SelectedPath) { $script:lastExportFolder = $d.SelectedPath; Persist }
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $map = Get-ExportMapping
     Export-QuMeterGeneralCsv -Readings $list -Path (Join-Path $d.SelectedPath "QuMeter_$stamp.csv")
@@ -1888,10 +1912,15 @@ $aUseManual.Add_Click({
 })
 $aLoad.Add_Click({
     $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'Text files (*.txt;*.csv)|*.txt;*.csv|All files (*.*)|*.*' }
-    if ($d.ShowDialog() -eq 'OK') { $aTargets.Text = [System.IO.File]::ReadAllText($d.FileName) }
+    Apply-QmFileDialogDefaults $d $null
+    if ($d.ShowDialog($f) -eq 'OK') { $aTargets.Text = [System.IO.File]::ReadAllText($d.FileName) }
 })
 $bOut.Add_Click({ Browse-Folder $aOut }); $bMps.Add_Click({ Browse-Folder $aMps }); $bLog.Add_Click({ Browse-Folder $aLogF })
-$bMap.Add_Click({ $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'JSON (*.json)|*.json' }; if ($d.ShowDialog() -eq 'OK') { $aMap.Text = $d.FileName } })
+$bMap.Add_Click({
+    $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'JSON (*.json)|*.json' }
+    Apply-QmFileDialogDefaults $d $null
+    if ($d.ShowDialog($f) -eq 'OK') { $aMap.Text = $d.FileName }
+})
 $bMapEdit.Add_Click({ $p = Resolve-QmPath $(if ($aMap.Text) { $aMap.Text } else { 'e-automate.mapping.json' }) $data; Start-Process notepad.exe -ArgumentList "`"$p`"" })
 $aSave.Add_Click({ [void](Save-All) })
 $aReload.Add_Click({ $script:cfg = Read-QmConfig -Path $configPath; Set-GuiFromConfig $script:cfg })

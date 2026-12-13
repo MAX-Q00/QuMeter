@@ -60,7 +60,10 @@ namespace QuSpace.QuMeter
                     return 1;
                 }
 
-                int rc = RunScript(appDir, script, engine, config, progress, trigger);
+                // Keep script discovery on appDir, but do not leave the runspace/process cwd on a
+                // non-writable Store install path (WindowsApps) or System32 — file dialogs hang there.
+                string workDir = ResolveWorkDirectory(appDir);
+                int rc = RunScript(appDir, workDir, script, engine, config, progress, trigger);
                 Log("exit rc=" + rc);
                 return rc;
             }
@@ -87,7 +90,42 @@ namespace QuSpace.QuMeter
             catch { }
         }
 
-        private static int RunScript(string appDir, string scriptPath, bool engine, string config, string progress, string trigger)
+        private static bool IsDirectoryWritable(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return false;
+            try
+            {
+                string probe = Path.Combine(dir, ".qm-write-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string ResolveWorkDirectory(string appDir)
+        {
+            if (IsDirectoryWritable(appDir)) return appDir;
+            string userData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "QuMeter");
+            try { Directory.CreateDirectory(userData); } catch { }
+            if (Directory.Exists(userData))
+            {
+                try { Environment.CurrentDirectory = userData; } catch { }
+                return userData;
+            }
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            if (!string.IsNullOrWhiteSpace(docs) && Directory.Exists(docs))
+            {
+                try { Environment.CurrentDirectory = docs; } catch { }
+                return docs;
+            }
+            return appDir;
+        }
+
+        private static int RunScript(string appDir, string workDir, string scriptPath, bool engine, string config, string progress, string trigger)
         {
             // Host Windows PowerShell 5.1 in-process on this STA thread (required for WinForms).
             // The in-process host otherwise obeys the machine's execution policy (Restricted by default),
@@ -102,7 +140,9 @@ namespace QuSpace.QuMeter
             using (PowerShell ps = PowerShell.Create())
             {
             ps.Runspace = rs;
-                ps.Runspace.SessionStateProxy.Path.SetLocation(appDir);
+                string location = string.IsNullOrWhiteSpace(workDir) ? appDir : workDir;
+                try { ps.Runspace.SessionStateProxy.Path.SetLocation(location); }
+                catch { ps.Runspace.SessionStateProxy.Path.SetLocation(appDir); }
 
                 if (engine)
                 {

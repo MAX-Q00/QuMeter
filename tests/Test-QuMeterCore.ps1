@@ -974,6 +974,80 @@ try {
     $script:QmPackageProbeDone = $false
 }
 
+Write-Host '=== Safe file-dialog directories ==='
+$dlgRoot = Join-Path $tmp 'dlg-safe'
+if (Test-Path -LiteralPath $dlgRoot) { Remove-Item -LiteralPath $dlgRoot -Recurse -Force }
+New-Item -ItemType Directory -Path $dlgRoot -Force | Out-Null
+$safeDir = Join-Path $dlgRoot 'safe-user-folder'
+New-Item -ItemType Directory -Path $safeDir -Force | Out-Null
+$safeFile = Join-Path $safeDir 'not-a-dir.txt'
+'skip' | Set-Content -LiteralPath $safeFile -Encoding UTF8
+$missingDir = Join-Path $dlgRoot 'does-not-exist'
+$fakeWinApps = Join-Path $dlgRoot 'WindowsApps\FakePkg'
+New-Item -ItemType Directory -Path $fakeWinApps -Force | Out-Null
+$fakeSys32 = Join-Path $dlgRoot 'Windows\System32'
+New-Item -ItemType Directory -Path $fakeSys32 -Force | Out-Null
+$fakePf = Join-Path $dlgRoot 'Program Files\QuMeter'
+New-Item -ItemType Directory -Path $fakePf -Force | Out-Null
+# Real Program Files / Windows roots are also unsafe when they exist on this machine.
+$realSys32 = $null
+if ($env:SystemRoot) { $realSys32 = Join-Path $env:SystemRoot 'System32' }
+$realPf = [Environment]::GetFolderPath('ProgramFiles')
+$fakePkgCache = Join-Path $dlgRoot 'AppData\Local\Packages\Fake.Pkg_123\LocalCache\Local\QuMeter'
+New-Item -ItemType Directory -Path $fakePkgCache -Force | Out-Null
+$fakePkgCacheSlash = $fakePkgCache + '\'
+
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path '')) 'empty path is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $null)) 'null path is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $missingDir)) 'missing folder is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $safeFile)) 'file path is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $fakeWinApps)) 'WindowsApps path is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path ($fakeWinApps + '\'))) 'WindowsApps path with trailing slash is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $fakeSys32)) 'fake System32-style path is unsafe'
+if ($realSys32 -and (Test-Path -LiteralPath $realSys32)) {
+    Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $realSys32)) 'real System32 is unsafe'
+}
+if ($realPf -and (Test-Path -LiteralPath $realPf)) {
+    Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $realPf)) 'Program Files is unsafe'
+}
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $fakePkgCache)) 'Packages LocalCache path is unsafe'
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $fakePkgCacheSlash)) 'Packages LocalCache trailing slash is unsafe'
+Assert-True (Test-QmIsSafeDialogDirectory -Path $safeDir) 'normal temp folder is safe'
+Assert-True (Test-QmIsSafeDialogDirectory -Path ($safeDir + '\')) 'safe folder with trailing slash stays safe'
+
+$docs = [Environment]::GetFolderPath('MyDocuments')
+$desk = [Environment]::GetFolderPath('Desktop')
+$fallbackUnsafe = Get-QmSafeDialogDirectory -Preferred $fakeWinApps
+Assert-True (Test-QmIsSafeDialogDirectory -Path $fallbackUnsafe) 'unsafe Preferred yields a safe fallback'
+Assert-True ($fallbackUnsafe -ne $fakeWinApps) 'unsafe Preferred is not returned'
+Assert-True (
+    [string]::Equals($fallbackUnsafe, $docs, [StringComparison]::OrdinalIgnoreCase) -or
+    [string]::Equals($fallbackUnsafe, $desk, [StringComparison]::OrdinalIgnoreCase) -or
+    [string]::Equals($fallbackUnsafe, $env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)
+) 'unsafe Preferred falls back to Documents, Desktop, or profile'
+
+$fallbackCache = Get-QmSafeDialogDirectory -Preferred $fakePkgCache
+Assert-True ($fallbackCache -ne $fakePkgCache) 'LocalCache Preferred is never returned'
+Assert-True (Test-QmIsSafeDialogDirectory -Path $fallbackCache) 'LocalCache Preferred fallback is safe'
+
+Assert-Eq (Get-QmSafeDialogDirectory -Preferred $safeDir) $safeDir 'safe Preferred is returned'
+
+$safeData = Join-Path $dlgRoot 'QuMeter'
+$safeOut = Join-Path $safeData 'output'
+New-Item -ItemType Directory -Path $safeOut -Force | Out-Null
+Assert-Eq (Get-QmSafeDialogDirectory -DataDir $safeData) $safeOut 'DataDir with output subfolder returns output'
+
+$pkgDataOnly = Get-QmSafeDialogDirectory -DataDir $fakePkgCache
+Assert-True ($pkgDataOnly -ne $fakePkgCache) 'unsafe DataDir is not returned'
+Assert-True (-not ($pkgDataOnly -like '*LocalCache*')) 'unsafe DataDir fallback avoids LocalCache'
+Assert-True (Test-QmIsSafeDialogDirectory -Path $pkgDataOnly) 'unsafe DataDir fallback is safe'
+
+# Remember-ExportPath only persists when Test-QmIsSafeDialogDirectory accepts the folder.
+Assert-True (-not (Test-QmIsSafeDialogDirectory -Path $fakePkgCache)) 'Remember-ExportPath helper rejects unsafe dirs'
+Assert-True (Test-QmIsSafeDialogDirectory -Path $safeDir) 'Remember-ExportPath helper accepts safe dirs'
+
+Remove-Item -LiteralPath $dlgRoot -Recurse -Force -ErrorAction SilentlyContinue
+
 Write-Host '=== MPS import mapping ==='
 Assert-Eq (Get-QmEditImportMappingButtonText) 'Edit Import Mapping...' 'import mapping button text'
 $builtinMap = Get-QmMpsFieldMap
