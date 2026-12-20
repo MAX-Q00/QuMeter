@@ -130,3 +130,7 @@ Save dialogs use ordinary file-type filters, for example `CSV (*.csv)`, `Excel w
 ---
 
 Published by QuSpace Studios LLC. © 2026 QuSpace Studios LLC.
+
+## Copyright
+
+© 2026 QuSpace Studios LLC. All rights reserved. See [LICENSE](LICENSE).
